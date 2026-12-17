@@ -11,6 +11,7 @@ const { checkUserLimit } = require('../utils/usageLimits')
 const { checkAndTrackOverLimit } = require('../utils/overLimitTracking')
 const { getAssigneeSupplierCategories, parseCategories } = require('../utils/suppliers')
 const { resolveLevelName } = require('../utils/agentLevels')
+const { buildManagerMap, wouldCreateCycle } = require('../utils/reportingLine')
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { APP_URL, API_URL } = require('../config/env')
 
@@ -595,6 +596,10 @@ router.put('/:id/agent-details', authenticateToken, async (req, res) => {
     const { id } = req.params
     const { companyId, role } = req.user
     const { level, skills } = req.body
+    // Who this agent reports to. Left out = leave as is; null/'' = nobody.
+    const managerChange = req.body.managerEmail === undefined
+      ? undefined
+      : ((req.body.managerEmail || '').trim().toLowerCase() || null)
 
     if (role !== 'superadmin' && role !== 'platform_owner') {
       return res.status(403).json({ error: 'Access denied' })
@@ -630,6 +635,25 @@ router.put('/:id/agent-details', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Pick one of your company\'s agent levels.' })
     }
 
+    if (managerChange) {
+      // Reporting lines are between support agents of this company only.
+      if (person.role !== 'agent') {
+        return res.status(400).json({ error: 'Only support agents can report to a manager.' })
+      }
+      const boss = await pool.query(
+        `SELECT p.name FROM Memberships m JOIN People p ON m.personId = p.id
+         WHERE LOWER(p.email) = $1 AND m.companyId = $2 AND m.role = 'agent' AND m.isActive = true`,
+        [managerChange, companyId]
+      )
+      if (boss.rows.length === 0) {
+        return res.status(400).json({ error: 'Pick an active agent from this company as the manager.' })
+      }
+      const everyone = await pool.query('SELECT email, managerEmail FROM Agents WHERE companyId = $1', [companyId])
+      if (wouldCreateCycle(buildManagerMap(everyone.rows), person.email, managerChange)) {
+        return res.status(400).json({ error: `${boss.rows[0].name} already reports to ${person.name} (directly or through someone else), so ${person.name} can't report to them.` })
+      }
+    }
+
     const existingAgent = await pool.query('SELECT id FROM Agents WHERE email = $1 AND companyId = $2', [person.email, companyId])
 
     if (existingAgent.rows.length > 0) {
@@ -637,10 +661,13 @@ router.put('/:id/agent-details', authenticateToken, async (req, res) => {
         'UPDATE Agents SET level = $1, skills = $2 WHERE email = $3 AND companyId = $4',
         [agentLevel, skills, person.email, companyId]
       )
+      if (managerChange !== undefined) {
+        await pool.query('UPDATE Agents SET managerEmail = $1 WHERE email = $2 AND companyId = $3', [managerChange, person.email, companyId])
+      }
     } else {
       await pool.query(
-        'INSERT INTO Agents (name, email, level, skills, companyId) VALUES ($1, $2, $3, $4, $5)',
-        [person.name, person.email, agentLevel, skills, companyId]
+        'INSERT INTO Agents (name, email, level, skills, companyId, managerEmail) VALUES ($1, $2, $3, $4, $5, $6)',
+        [person.name, person.email, agentLevel, skills, companyId, managerChange || null]
       )
     }
 
@@ -767,6 +794,7 @@ router.put('/:id/role', authenticateToken, async (req, res) => {
 
       if (!holdsTickets(newRole)) {
         await pool.query('DELETE FROM Agents WHERE email = $1 AND companyId = $2', [membership.email, companyId])
+        await pool.query('UPDATE Agents SET managerEmail = NULL WHERE LOWER(managerEmail) = LOWER($1) AND companyId = $2', [membership.email, companyId])
       }
     }
 
@@ -824,6 +852,8 @@ router.delete('/:id', authenticateToken, async (req, res) => {
       if (conflict) return res.status(conflict.status).json(conflict.body)
 
       await pool.query('DELETE FROM Agents WHERE email = $1 AND companyId = $2', [membership.email, companyId])
+      // Anyone who reported to them now reports to nobody.
+      await pool.query('UPDATE Agents SET managerEmail = NULL WHERE LOWER(managerEmail) = LOWER($1) AND companyId = $2', [membership.email, companyId])
     }
 
     await pool.query('DELETE FROM Memberships WHERE id = $1 AND companyId = $2', [id, companyId])
