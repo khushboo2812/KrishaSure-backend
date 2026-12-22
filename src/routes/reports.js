@@ -4,6 +4,7 @@ const { pool } = require('../config/db')
 const { authenticateToken, requireSuperadmin } = require('../middleware/auth')
 const { parseWindow, buildTrendSeries } = require('../utils/reportTrends')
 const { activeBusinessHours, getEffectiveBusinessHours } = require('../utils/businessHours')
+const { getTeamMembers } = require('../utils/agentScope')
 const { resolveSlaRule, getCompanyBusinessHours, getClientOrgBusinessHoursById, getCategoryNameToId } = require('../utils/slaData')
 
 // A reopened ticket's current round is measured from when it was
@@ -35,79 +36,102 @@ function isWithinSla(ticket, slaRules, companyBusinessHours, clientOrgBusinessHo
   return activeBusinessHours(ticket, ticket.resolvedat, effective) <= rule.maxhours
 }
 
+// Per-agent performance numbers for the given agent rows ({id, name,
+// email}), within the date-range window. Shared by the company-wide view
+// (admins) and a manager's team view so both use identical definitions.
+async function computeAgentPerformance(companyId, start, agentRows) {
+  const businessHours = await getCompanyBusinessHours(companyId)
+  const clientOrgBusinessHoursById = await getClientOrgBusinessHoursById(companyId)
+  const categoryNameToId = await getCategoryNameToId(companyId)
+  const slaRulesResult = await pool.query('SELECT priority, categoryId, clientOrgId, internalOnly, maxHours FROM SLARules WHERE companyId = $1', [companyId])
+  const slaRules = slaRulesResult.rows
+
+  // Every ticket assigned to any of this company's agents — resolved-
+  // in-window stats and the live open count both come from this one
+  // set, computed in JS below rather than as separate SQL aggregates.
+  const ticketsResult = await pool.query(
+    `SELECT t.id, t.assignedTo, t.status, t.priority, t.category, t.createdAt, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
+     FROM Tickets t
+     JOIN Agents a ON a.name = t.assignedTo AND a.companyId = t.companyId
+     WHERE t.companyId = $1`,
+    [companyId]
+  )
+
+  // Hours logged is computed separately (not joined into the query
+  // above) to avoid a join fan-out between Tickets and HoursLog
+  // double-counting rows.
+  const hoursResult = await pool.query(
+    `SELECT h.loggedBy, COALESCE(SUM(h.hoursSpent), 0) AS totalhours
+     FROM HoursLog h
+     JOIN Tickets t ON h.ticketId = t.id
+     WHERE t.companyId = $1 AND h.loggedAt >= $2
+     GROUP BY h.loggedBy`,
+    [companyId, start]
+  )
+  const hoursByEmail = {}
+  hoursResult.rows.forEach(r => { hoursByEmail[r.loggedby] = parseFloat(r.totalhours) })
+
+  const agents = agentRows.map(agent => {
+    const ticketsForAgent = ticketsResult.rows.filter(t => t.assignedto === agent.name)
+    const resolvedInWindow = ticketsForAgent.filter(t => t.status === 'Resolved' && t.resolvedat && new Date(t.resolvedat) >= start)
+    const openCount = ticketsForAgent.filter(t => t.status !== 'Resolved').length
+
+    const resolutionHours = resolvedInWindow.map(t => (new Date(t.resolvedat) - new Date(getTimerStart(t))) / (1000 * 60 * 60))
+    const avgResolutionHours = resolutionHours.length > 0
+      ? resolutionHours.reduce((sum, h) => sum + h, 0) / resolutionHours.length
+      : null
+
+    // Time spent waiting on the client, shown next to the SLA numbers
+    // so a habit of parking tickets in Pending is visible.
+    const pendingNowCount = ticketsForAgent.filter(t => t.status === 'Pending').length
+    const pausedHoursResolved = resolvedInWindow.reduce((sum, t) => sum + (Number(t.pausedbusinesshours) || 0), 0)
+
+    const eligible = resolvedInWindow.filter(t => isSlaEligible(t, slaRules, categoryNameToId))
+    const breached = eligible.filter(t => isWithinSla(t, slaRules, businessHours, clientOrgBusinessHoursById, categoryNameToId) === false)
+
+    return {
+      id: agent.id,
+      name: agent.name,
+      email: agent.email,
+      resolvedCount: resolvedInWindow.length,
+      openCount,
+      avgResolutionHours,
+      slaBreachRate: eligible.length > 0 ? (breached.length / eligible.length) * 100 : null,
+      hoursLogged: hoursByEmail[agent.email] || 0,
+      pendingNowCount,
+      pausedHoursResolved
+    }
+  })
+
+  return agents
+}
+
 // GET per-agent performance for the company, within the date-range window.
 // Superadmin/admin only — this is the comparative, cross-agent view.
 router.get('/agent-performance', authenticateToken, requireSuperadmin, async (req, res) => {
   try {
     const { companyId } = req.user
     const { start } = parseWindow(req.query)
-
-    const businessHours = await getCompanyBusinessHours(companyId)
-    const clientOrgBusinessHoursById = await getClientOrgBusinessHoursById(companyId)
-    const categoryNameToId = await getCategoryNameToId(companyId)
-    const slaRulesResult = await pool.query('SELECT priority, categoryId, clientOrgId, internalOnly, maxHours FROM SLARules WHERE companyId = $1', [companyId])
-    const slaRules = slaRulesResult.rows
-
-    // Every ticket assigned to any of this company's agents — resolved-
-    // in-window stats and the live open count both come from this one
-    // set, computed in JS below rather than as separate SQL aggregates.
-    const ticketsResult = await pool.query(
-      `SELECT t.id, t.assignedTo, t.status, t.priority, t.category, t.createdAt, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
-       FROM Tickets t
-       JOIN Agents a ON a.name = t.assignedTo AND a.companyId = t.companyId
-       WHERE t.companyId = $1`,
-      [companyId]
-    )
-
     const agentsResult = await pool.query('SELECT id, name, email FROM Agents WHERE companyId = $1 ORDER BY name', [companyId])
+    res.json(await computeAgentPerformance(companyId, start, agentsResult.rows))
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
 
-    // Hours logged is computed separately (not joined into the query
-    // above) to avoid a join fan-out between Tickets and HoursLog
-    // double-counting rows.
-    const hoursResult = await pool.query(
-      `SELECT h.loggedBy, COALESCE(SUM(h.hoursSpent), 0) AS totalhours
-       FROM HoursLog h
-       JOIN Tickets t ON h.ticketId = t.id
-       WHERE t.companyId = $1 AND h.loggedAt >= $2
-       GROUP BY h.loggedBy`,
-      [companyId, start]
-    )
-    const hoursByEmail = {}
-    hoursResult.rows.forEach(r => { hoursByEmail[r.loggedby] = parseFloat(r.totalhours) })
-
-    const agents = agentsResult.rows.map(agent => {
-      const ticketsForAgent = ticketsResult.rows.filter(t => t.assignedto === agent.name)
-      const resolvedInWindow = ticketsForAgent.filter(t => t.status === 'Resolved' && t.resolvedat && new Date(t.resolvedat) >= start)
-      const openCount = ticketsForAgent.filter(t => t.status !== 'Resolved').length
-
-      const resolutionHours = resolvedInWindow.map(t => (new Date(t.resolvedat) - new Date(getTimerStart(t))) / (1000 * 60 * 60))
-      const avgResolutionHours = resolutionHours.length > 0
-        ? resolutionHours.reduce((sum, h) => sum + h, 0) / resolutionHours.length
-        : null
-
-      // Time spent waiting on the client, shown next to the SLA numbers
-      // so a habit of parking tickets in Pending is visible.
-      const pendingNowCount = ticketsForAgent.filter(t => t.status === 'Pending').length
-      const pausedHoursResolved = resolvedInWindow.reduce((sum, t) => sum + (Number(t.pausedbusinesshours) || 0), 0)
-
-      const eligible = resolvedInWindow.filter(t => isSlaEligible(t, slaRules, categoryNameToId))
-      const breached = eligible.filter(t => isWithinSla(t, slaRules, businessHours, clientOrgBusinessHoursById, categoryNameToId) === false)
-
-      return {
-        id: agent.id,
-        name: agent.name,
-        email: agent.email,
-        resolvedCount: resolvedInWindow.length,
-        openCount,
-        avgResolutionHours,
-        slaBreachRate: eligible.length > 0 ? (breached.length / eligible.length) * 100 : null,
-        hoursLogged: hoursByEmail[agent.email] || 0,
-        pendingNowCount,
-        pausedHoursResolved
-      }
-    })
-
-    res.json(agents)
+// GET performance of the people who report to the requesting agent
+// (directly or through other managers), same numbers as the admin view.
+// An agent with nobody reporting to them gets an empty list. Admins use
+// /agent-performance instead.
+router.get('/team-performance', authenticateToken, async (req, res) => {
+  try {
+    if (req.user.role !== 'agent') {
+      return res.status(403).json({ error: 'Access denied' })
+    }
+    const { companyId } = req.user
+    const { start } = parseWindow(req.query)
+    const team = await getTeamMembers(pool, req.user)
+    res.json(await computeAgentPerformance(companyId, start, team))
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
