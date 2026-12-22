@@ -3,6 +3,8 @@
 // them), but their Agents.skills is also a hard boundary: a supplier
 // only ever sees, or is assigned, tickets whose category is in it.
 
+const { getAgentTicketScope } = require('./agentScope')
+
 function parseCategories(skills) {
   return (skills || '').split(',').map(s => s.trim()).filter(Boolean)
 }
@@ -47,11 +49,17 @@ function clientCanSeeTicket(user, ticket) {
 
 // One check for "can this user reach this ticket at all", beyond it
 // being in their company: suppliers are limited to their categories,
-// clients to their own tickets.
-async function userCanSeeTicket(pool, user, ticket) {
+// clients to their own tickets, agents to their own and their team's.
+async function userCanSeeTicket(pool, user, ticket, { skipAgentScope = false } = {}) {
   if (!clientCanSeeTicket(user, ticket)) return false
   const categories = await getSupplierCategories(pool, user)
-  return supplierCanSeeCategory(categories, ticket.category)
+  if (!supplierCanSeeCategory(categories, ticket.category)) return false
+  // An agent only reaches their own tickets and their team's.
+  if (!skipAgentScope) {
+    const scope = await getAgentTicketScope(pool, user)
+    if (scope && !scope.includes(ticket.assignedto)) return false
+  }
+  return true
 }
 
 module.exports = { parseCategories, getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCategories, clientCanSeeTicket, userCanSeeTicket }

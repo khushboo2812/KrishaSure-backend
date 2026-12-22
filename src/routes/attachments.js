@@ -25,7 +25,7 @@ router.post('/:ticketId', authenticateToken, upload.array('files', 10), async (r
       return res.status(400).json({ error: 'No file provided' })
     }
 
-    if (!(await canAccessTicket(pool, ticketId, req.user))) {
+    if (!(await canAccessTicket(pool, ticketId, req.user, { skipAgentScope: true }))) {
       return res.status(404).json({ error: 'Ticket not found' })
     }
 

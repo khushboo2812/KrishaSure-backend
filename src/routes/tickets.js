@@ -7,6 +7,7 @@ const { generateTicketId } = require('../utils/ticketId')
 const { getTicketReplyFromAddress } = require('../utils/supportEmail')
 const { PRIORITIES } = require('../utils/classifyTicket')
 const { markPending, resumeFromPending, currentPendingHours } = require('../utils/pendingTickets')
+const { getAgentTicketScope } = require('../utils/agentScope')
 const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCategories, userCanSeeTicket } = require('../utils/suppliers')
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
@@ -37,6 +38,7 @@ router.get('/', authenticateToken, async (req, res) => {
     const { companyId } = req.user
     const supplierCategories = await getSupplierCategories(pool, req.user)
     const ownEmailOnly = req.user.role === 'client' ? req.user.email : null
+    const agentAssignees = await getAgentTicketScope(pool, req.user)
     const result = await pool.query(
       `SELECT t.*, p.name AS clientName
        FROM Tickets t
@@ -44,8 +46,9 @@ router.get('/', authenticateToken, async (req, res) => {
        WHERE t.companyId = $1
          AND ($2::text[] IS NULL OR t.category = ANY($2::text[]))
          AND ($3::text IS NULL OR LOWER(t.clientEmail) = LOWER($3::text))
+         AND ($4::text[] IS NULL OR t.assignedTo = ANY($4::text[]))
        ORDER BY t.createdAt DESC`,
-      [companyId, supplierCategories, ownEmailOnly]
+      [companyId, supplierCategories, ownEmailOnly, agentAssignees]
     )
     res.json(result.rows)
   } catch (err) {
