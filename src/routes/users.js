@@ -154,10 +154,26 @@ router.get('/', authenticateToken, async (req, res) => {
   }
 })
 
+// "Reports to" picked while adding a person. Resolves to the manager's
+// lowercased email (or null for nobody), or { error } if it can't be
+// used. A brand-new agent has no reports yet, so no cycle is possible.
+async function resolveNewReportsTo(companyId, role, requested) {
+  const managerEmail = (requested || '').trim().toLowerCase()
+  if (!managerEmail) return { managerEmail: null }
+  if (role !== 'agent') return { error: 'Only support agents can report to a manager.' }
+  const boss = await pool.query(
+    `SELECT p.id FROM Memberships m JOIN People p ON m.personId = p.id
+     WHERE LOWER(p.email) = $1 AND m.companyId = $2 AND m.role = 'agent' AND m.isActive = true`,
+    [managerEmail, companyId]
+  )
+  if (boss.rows.length === 0) return { error: 'Pick an active agent from this company as the manager.' }
+  return { managerEmail }
+}
+
 router.post('/', authenticateToken, async (req, res) => {
   try {
     const { companyId, role: callerRole } = req.user
-    const { name, email, role, level, skills, clientOrgId, alsoAgent } = req.body
+    const { name, email, role, level, skills, clientOrgId, alsoAgent, managerEmail: requestedManager } = req.body
 
     // Without this, any authenticated member of a company — including a
     // client — could call this directly (bypassing the User Management
@@ -181,6 +197,9 @@ router.post('/', authenticateToken, async (req, res) => {
     if (agentLevel === null) {
       return res.status(400).json({ error: 'Pick one of your company\'s agent levels.' })
     }
+    const reportsTo = await resolveNewReportsTo(companyId, role, requestedManager)
+    if (reportsTo.error) return res.status(400).json({ error: reportsTo.error })
+
 
     // If this email already belongs to a real person, don't silently
     // create a duplicate identity and don't silently link them either —
@@ -215,8 +234,8 @@ router.post('/', authenticateToken, async (req, res) => {
 
     if (role === 'agent' || role === 'supplier' || (role === 'superadmin' && alsoAgent)) {
       await pool.query(
-        'INSERT INTO Agents (name, email, level, skills, companyId) VALUES ($1, $2, $3, $4, $5)',
-        [name, email, agentLevel, skills || '', companyId]
+        'INSERT INTO Agents (name, email, level, skills, companyId, managerEmail) VALUES ($1, $2, $3, $4, $5, $6)',
+        [name, email, agentLevel, skills || '', companyId, reportsTo.managerEmail]
       )
     }
 
@@ -251,7 +270,7 @@ router.post('/', authenticateToken, async (req, res) => {
 router.post('/link-membership', authenticateToken, async (req, res) => {
   try {
     const { companyId, role: callerRole } = req.user
-    const { personId, role, clientOrgId, level, skills, alsoAgent } = req.body
+    const { personId, role, clientOrgId, level, skills, alsoAgent, managerEmail: requestedManager } = req.body
 
     // Same privilege-escalation guard as POST / above — this is the
     // other path to creating a membership with an arbitrary role.
@@ -268,6 +287,9 @@ router.post('/link-membership', authenticateToken, async (req, res) => {
     if (agentLevel === null) {
       return res.status(400).json({ error: 'Pick one of your company\'s agent levels.' })
     }
+    const reportsTo = await resolveNewReportsTo(companyId, role, requestedManager)
+    if (reportsTo.error) return res.status(400).json({ error: reportsTo.error })
+
 
     const personResult = await pool.query('SELECT * FROM People WHERE id = $1', [personId])
     const person = personResult.rows[0]
@@ -290,8 +312,8 @@ router.post('/link-membership', authenticateToken, async (req, res) => {
 
     if (role === 'agent' || role === 'supplier' || (role === 'superadmin' && alsoAgent)) {
       await pool.query(
-        'INSERT INTO Agents (name, email, level, skills, companyId) VALUES ($1, $2, $3, $4, $5)',
-        [person.name, person.email, agentLevel, skills || '', companyId]
+        'INSERT INTO Agents (name, email, level, skills, companyId, managerEmail) VALUES ($1, $2, $3, $4, $5, $6)',
+        [person.name, person.email, agentLevel, skills || '', companyId, reportsTo.managerEmail]
       )
     }
 
