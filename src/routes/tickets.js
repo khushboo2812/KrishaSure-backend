@@ -7,7 +7,7 @@ const { generateTicketId } = require('../utils/ticketId')
 const { getTicketReplyFromAddress } = require('../utils/supportEmail')
 const { PRIORITIES } = require('../utils/classifyTicket')
 const { markPending, resumeFromPending, currentPendingHours } = require('../utils/pendingTickets')
-const { getAgentTicketScope } = require('../utils/agentScope')
+const { getAgentTicketScope, isAssignedToAgent } = require('../utils/agentScope')
 const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCategories, userCanSeeTicket } = require('../utils/suppliers')
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
@@ -171,6 +171,13 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
 
     if (!ticket || await hiddenFromUser(req.user, ticket)) {
       return res.status(404).json({ error: 'Ticket not found' })
+    }
+
+    // A manager can see and work their team's tickets, but closing one
+    // is for the person it's assigned to.
+    if (req.user.role === 'agent' && status === 'Resolved' && ticket.status !== 'Resolved' &&
+        !(await isAssignedToAgent(pool, req.user, ticket))) {
+      return res.status(403).json({ error: `Only ${ticket.assignedto || 'the assigned agent'} can resolve this ticket.` })
     }
 
     const assigneeChanging = (assignedTo || null) !== (ticket.assignedto || null)

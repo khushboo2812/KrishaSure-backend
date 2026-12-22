@@ -28,4 +28,12 @@ async function getTeamMembers(pool, user) {
   return result.rows.filter(a => team.has((a.email || '').trim().toLowerCase()))
 }
 
-module.exports = { getAgentTicketScope, getTeamMembers }
+// Whether this ticket is assigned to the agent themselves (as opposed to
+// someone on their team).
+async function isAssignedToAgent(pool, user, ticket) {
+  const result = await pool.query('SELECT name FROM Agents WHERE LOWER(email) = LOWER($1) AND companyId = $2', [user.email, user.companyId])
+  const ownName = result.rows[0]?.name || user.name
+  return !!ticket.assignedto && ticket.assignedto === ownName
+}
+
+module.exports = { getAgentTicketScope, getTeamMembers, isAssignedToAgent }
