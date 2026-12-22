@@ -8,14 +8,11 @@ const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { APP_URL } = require('../config/env')
 
 const RESET_COOLDOWN_MS = 60 * 1000
+const RESET_LINK_MINUTES = 60
+const GENERIC_MESSAGE = 'If this email exists, a reset link has been sent.'
 
-function generateTempPassword() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$'
-  let password = ''
-  for (let i = 0; i < 10; i++) {
-    password += chars.charAt(Math.floor(Math.random() * chars.length))
-  }
-  return password
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex')
 }
 
 // Request password reset
@@ -27,7 +24,7 @@ router.post('/request', async (req, res) => {
 
     if (result.rows.length === 0) {
       // Don't reveal if email exists or not (security best practice)
-      return res.json({ message: 'If this email exists, a reset link has been sent.' })
+      return res.json({ message: GENERIC_MESSAGE })
     }
 
     const person = result.rows[0]
@@ -41,40 +38,72 @@ router.post('/request', async (req, res) => {
     if (person.lastpasswordresetrequestat) {
       const elapsed = Date.now() - new Date(person.lastpasswordresetrequestat).getTime()
       if (elapsed < RESET_COOLDOWN_MS) {
-        return res.json({ message: 'If this email exists, a reset link has been sent.' })
+        return res.json({ message: GENERIC_MESSAGE })
       }
     }
 
-    const tempPassword = generateTempPassword()
-    const hashedPassword = await bcrypt.hash(tempPassword, 10)
-
-    // One password per person across every membership — resetting it
-    // here resets access for all of them, same as changing it any other way.
+    // A one-time link, valid for an hour. Nothing about the person's
+    // password changes until they use it, so asking for a reset for
+    // someone else's email only sends that person a link they can ignore.
+    const token = crypto.randomBytes(32).toString('hex')
     await pool.query(
-      'UPDATE People SET password = $1, mustChangePassword = true, lastPasswordResetRequestAt = NOW() WHERE id = $2',
-      [hashedPassword, person.id]
+      `UPDATE People SET passwordResetTokenHash = $1, passwordResetExpiresAt = NOW() + ($2 || ' minutes')::interval, lastPasswordResetRequestAt = NOW() WHERE id = $3`,
+      [hashToken(token), String(RESET_LINK_MINUTES), person.id]
     )
+    const link = `${APP_URL}/?resetToken=${token}`
 
     sendEmail(
-      email,
-      'Password Reset - KrishaSure 🔐',
+      person.email,
+      'Reset your KrishaSure password 🔐',
       `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
           ${EMAIL_LOGO}
-          <h1 style="color: #0A2540;">Password Reset Request</h1>
+          <h1 style="color: #0A2540;">Reset your password</h1>
           <p>Hi ${person.name},</p>
-          <p>We received a request to reset your password.</p>
-          <p><strong>Your new temporary password:</strong> ${tempPassword}</p>
-          <p>Please login and change this password immediately!!</p>
-          <a href="${APP_URL}" style="background: #00C2CB; color: #0A2540; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Login to KrishaSure</a>
+          <p>We received a request to reset your KrishaSure password. Click the button below to choose a new one. The link works once and expires in ${RESET_LINK_MINUTES} minutes.</p>
+          <a href="${link}" style="background: #00C2CB; color: #0A2540; padding: 12px 24px; border-radius: 8px; text-decoration: none;">Choose a new password</a>
           <br/><br/>
-          <p style="color: #64748B; font-size: 12px;">If you didn't request this, please contact support immediately.</p>
+          <p style="color: #64748B; font-size: 12px;">If you didn't ask for this, you can ignore this email — your current password still works and nothing has changed.</p>
           <p style="color: #64748B; font-size: 12px;">KrishaSure · Powered by Krisha Solutions</p>
         </div>
       `
     )
 
-    res.json({ message: 'If this email exists, a reset link has been sent.' })
+    res.json({ message: GENERIC_MESSAGE })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Sets the new password from the emailed link. The token is single-use
+// and short-lived; using it also clears any login lockout, since the
+// person has just proven they control the inbox.
+router.post('/confirm', async (req, res) => {
+  try {
+    const { token, password } = req.body
+    if (!token || typeof token !== 'string') {
+      return res.status(400).json({ error: 'This reset link is not valid. Request a new one.' })
+    }
+    if (!password || password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' })
+    }
+
+    const result = await pool.query(
+      'SELECT id FROM People WHERE passwordResetTokenHash = $1 AND passwordResetExpiresAt > NOW()',
+      [hashToken(token)]
+    )
+    const person = result.rows[0]
+    if (!person) {
+      return res.status(400).json({ error: 'This reset link has expired or was already used. Request a new one.' })
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10)
+    await pool.query(
+      `UPDATE People SET password = $1, mustChangePassword = false, failedLoginAttempts = 0, lockedUntil = NULL,
+         passwordResetTokenHash = NULL, passwordResetExpiresAt = NULL WHERE id = $2`,
+      [hashedPassword, person.id]
+    )
+    res.json({ message: 'Password changed. You can log in with it now.' })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
