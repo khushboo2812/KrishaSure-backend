@@ -37,15 +37,17 @@ async function commentBelongsToCompany(pool, commentId, companyId) {
 // ticket's comments or attachments use these rather than the
 // company-only checks, so a supplier can't read a ticket outside their
 // categories just by guessing its id.
-async function canAccessTicket(pool, ticketId, user) {
-  const result = await pool.query('SELECT category, clientEmail FROM Tickets WHERE id = $1 AND companyId = $2', [ticketId, user.companyId])
+// skipAgentScope: used only when adding attachments right after raising a
+// ticket, which an agent may have just routed to someone else.
+async function canAccessTicket(pool, ticketId, user, options) {
+  const result = await pool.query('SELECT category, clientEmail, assignedTo FROM Tickets WHERE id = $1 AND companyId = $2', [ticketId, user.companyId])
   if (result.rows.length === 0) return false
-  return userCanSeeTicket(pool, user, result.rows[0])
+  return userCanSeeTicket(pool, user, result.rows[0], options)
 }
 
 async function canAccessAttachment(pool, attachmentId, user) {
   const result = await pool.query(
-    `SELECT t.category, t.clientEmail FROM TicketAttachments ta JOIN Tickets t ON t.id = ta.ticketId WHERE ta.id = $1 AND t.companyId = $2`,
+    `SELECT t.category, t.clientEmail, t.assignedTo FROM TicketAttachments ta JOIN Tickets t ON t.id = ta.ticketId WHERE ta.id = $1 AND t.companyId = $2`,
     [attachmentId, user.companyId]
   )
   if (result.rows.length === 0) return false
