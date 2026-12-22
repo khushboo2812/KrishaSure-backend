@@ -19,4 +19,13 @@ async function getAgentTicketScope(pool, user) {
   return [...names].filter(Boolean)
 }
 
-module.exports = { getAgentTicketScope }
+// The people who report to this agent, directly or through other
+// managers, as agent rows ({id, name, email}) ordered by name. Not
+// including the agent themselves.
+async function getTeamMembers(pool, user) {
+  const result = await pool.query('SELECT id, name, email, managerEmail FROM Agents WHERE companyId = $1 ORDER BY name', [user.companyId])
+  const team = teamEmails(buildManagerMap(result.rows), user.email)
+  return result.rows.filter(a => team.has((a.email || '').trim().toLowerCase()))
+}
+
+module.exports = { getAgentTicketScope, getTeamMembers }
