@@ -176,57 +176,83 @@ router.get('/my-performance', authenticateToken, async (req, res) => {
   }
 })
 
+// Created-vs-resolved volume and SLA compliance %, time-bucketed over the
+// date-range window. With no assignee list it covers the whole company
+// (admins); with one, only tickets assigned to those people (a manager's
+// team). Shared so both views use identical definitions.
+async function computeTicketTrends(companyId, query, assigneeNames) {
+  const { bucket, now, start } = parseWindow(query)
+  const scoped = Array.isArray(assigneeNames)
+  const scopeSql = scoped ? ' AND assignedTo = ANY($4)' : ''
+  const scopeParams = scoped ? [assigneeNames] : []
+
+  // The full list of buckets in the window (zero-filled via
+  // generate_series) so the chart has no gaps on quiet days.
+  const bucketsResult = await pool.query(
+    `SELECT generate_series(date_trunc($1, $2::timestamptz), date_trunc($1, $3::timestamptz), ('1 ' || $1)::interval) AS bucket`,
+    [bucket, start, now]
+  )
+
+  const createdResult = await pool.query(
+    `SELECT date_trunc($1, createdAt) AS bucket, COUNT(*) AS cnt
+     FROM Tickets WHERE companyId = $2 AND createdAt >= $3${scopeSql}
+     GROUP BY 1`,
+    [bucket, companyId, start, ...scopeParams]
+  )
+
+  // Bucketing itself (date_trunc) stays in SQL — unaffected by
+  // business hours, and doing it here guarantees these bucket keys
+  // line up exactly with bucketsResult above. Only the eligible/
+  // within-SLA classification per ticket happens in JS, since that
+  // needs the business-hours-aware algorithm SQL can't run.
+  const resolvedRawResult = await pool.query(
+    `SELECT date_trunc($1, t.resolvedAt) AS bucket, t.priority, t.category, t.createdAt, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
+     FROM Tickets t
+     WHERE t.companyId = $2 AND t.status = 'Resolved' AND t.resolvedAt >= $3${scopeSql.replace('assignedTo', 't.assignedTo')}`,
+    [bucket, companyId, start, ...scopeParams]
+  )
+
+  const businessHours = await getCompanyBusinessHours(companyId)
+  const clientOrgBusinessHoursById = await getClientOrgBusinessHoursById(companyId)
+  const categoryNameToId = await getCategoryNameToId(companyId)
+  const slaRulesResult = await pool.query('SELECT priority, categoryId, clientOrgId, internalOnly, maxHours FROM SLARules WHERE companyId = $1', [companyId])
+  const slaRules = slaRulesResult.rows
+
+  const byBucket = {}
+  for (const row of resolvedRawResult.rows) {
+    const key = new Date(row.bucket).toISOString()
+    if (!byBucket[key]) byBucket[key] = { bucket: row.bucket, resolvedcnt: 0, eligiblecnt: 0, withinslacnt: 0 }
+    byBucket[key].resolvedcnt++
+    if (isSlaEligible(row, slaRules, categoryNameToId)) {
+      byBucket[key].eligiblecnt++
+      if (isWithinSla(row, slaRules, businessHours, clientOrgBusinessHoursById, categoryNameToId)) byBucket[key].withinslacnt++
+    }
+  }
+
+  return buildTrendSeries(bucketsResult.rows, createdResult.rows, Object.values(byBucket))
+}
+
 // GET ticket volume (created vs resolved) and SLA compliance %,
 // time-bucketed over the date-range window. Superadmin/admin only.
 router.get('/ticket-trends', authenticateToken, requireSuperadmin, async (req, res) => {
   try {
-    const { companyId } = req.user
-    const { bucket, now, start } = parseWindow(req.query)
+    res.json(await computeTicketTrends(req.user.companyId, req.query, null))
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
 
-    // The full list of buckets in the window (zero-filled via
-    // generate_series) so the chart has no gaps on quiet days.
-    const bucketsResult = await pool.query(
-      `SELECT generate_series(date_trunc($1, $2::timestamptz), date_trunc($1, $3::timestamptz), ('1 ' || $1)::interval) AS bucket`,
-      [bucket, start, now]
-    )
-
-    const createdResult = await pool.query(
-      `SELECT date_trunc($1, createdAt) AS bucket, COUNT(*) AS cnt
-       FROM Tickets WHERE companyId = $2 AND createdAt >= $3
-       GROUP BY 1`,
-      [bucket, companyId, start]
-    )
-
-    // Bucketing itself (date_trunc) stays in SQL — unaffected by
-    // business hours, and doing it here guarantees these bucket keys
-    // line up exactly with bucketsResult above. Only the eligible/
-    // within-SLA classification per ticket happens in JS, since that
-    // needs the business-hours-aware algorithm SQL can't run.
-    const resolvedRawResult = await pool.query(
-      `SELECT date_trunc($1, t.resolvedAt) AS bucket, t.priority, t.category, t.createdAt, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
-       FROM Tickets t
-       WHERE t.companyId = $2 AND t.status = 'Resolved' AND t.resolvedAt >= $3`,
-      [bucket, companyId, start]
-    )
-
-    const businessHours = await getCompanyBusinessHours(companyId)
-    const clientOrgBusinessHoursById = await getClientOrgBusinessHoursById(companyId)
-    const categoryNameToId = await getCategoryNameToId(companyId)
-    const slaRulesResult = await pool.query('SELECT priority, categoryId, clientOrgId, internalOnly, maxHours FROM SLARules WHERE companyId = $1', [companyId])
-    const slaRules = slaRulesResult.rows
-
-    const byBucket = {}
-    for (const row of resolvedRawResult.rows) {
-      const key = new Date(row.bucket).toISOString()
-      if (!byBucket[key]) byBucket[key] = { bucket: row.bucket, resolvedcnt: 0, eligiblecnt: 0, withinslacnt: 0 }
-      byBucket[key].resolvedcnt++
-      if (isSlaEligible(row, slaRules, categoryNameToId)) {
-        byBucket[key].eligiblecnt++
-        if (isWithinSla(row, slaRules, businessHours, clientOrgBusinessHoursById, categoryNameToId)) byBucket[key].withinslacnt++
-      }
+// GET the same trends for only the people who report to the requesting
+// agent (directly or through other managers) — the same people as
+// /team-performance, never the manager themselves. An agent with nobody
+// reporting to them gets empty-but-valid series. Admins use /ticket-trends.
+router.get('/team-trends', authenticateToken, async (req, res) => {
+  try {
+    if (req.user.role !== 'agent') {
+      return res.status(403).json({ error: 'Access denied' })
     }
-
-    res.json(buildTrendSeries(bucketsResult.rows, createdResult.rows, Object.values(byBucket)))
+    const team = await getTeamMembers(pool, req.user)
+    res.json(await computeTicketTrends(req.user.companyId, req.query, team.map(a => a.name)))
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
