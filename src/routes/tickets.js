@@ -97,6 +97,39 @@ router.post('/', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: `${assignedTo} is a supplier who doesn't cover the ${category} category` })
     }
 
+    // An agent raising a ticket can name the owner and also bring in
+    // helpers straight away (e.g. a maintenance job with several
+    // engineers). Everything is checked before the ticket is created, so
+    // a bad name never leaves a half-set-up ticket behind.
+    const helperNames = Array.isArray(req.body.helpers)
+      ? [...new Set(req.body.helpers.map(h => String(h).trim()).filter(Boolean))]
+      : []
+    let helperAgents = []
+    if (helperNames.length > 0) {
+      if (req.user.role !== 'agent') {
+        return res.status(403).json({ error: 'Only agents can add helpers when raising a ticket.' })
+      }
+      if (!assignedTo) {
+        return res.status(400).json({ error: 'Choose an owner before adding helpers.' })
+      }
+      if (helperNames.length > MAX_HELPERS) {
+        return res.status(400).json({ error: `A ticket can have up to ${MAX_HELPERS} helpers.` })
+      }
+      if (helperNames.includes(assignedTo)) {
+        return res.status(400).json({ error: `${assignedTo} owns this ticket, so can't also be a helper.` })
+      }
+      const found = await pool.query('SELECT name, email FROM Agents WHERE name = ANY($1::text[]) AND companyId = $2', [helperNames, companyId])
+      helperAgents = found.rows
+      if (helperAgents.length !== helperNames.length) {
+        return res.status(404).json({ error: 'One of the helpers isn\'t on your team.' })
+      }
+      for (const h of helperAgents) {
+        if (!(await assigneeCanTake(h.name, companyId, category))) {
+          return res.status(400).json({ error: `${h.name} is a supplier who doesn't cover the ${category} category` })
+        }
+      }
+    }
+
     const ticketId = await generateTicketId(pool)
 const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 
@@ -110,6 +143,13 @@ const insertResult = await pool.query(
   [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null]
 )
 const newTicketDbId = insertResult.rows[0].id
+
+    for (const helper of helperAgents) {
+      await addHelperToTicket({
+        ticket: { id: newTicketDbId, ticketid: ticketId, title, assignedto: assignedTo, clientorgid: clientOrgId || null },
+        agent: helper, byName: req.user.name, companyId
+      })
+    }
 
     const admins = await pool.query("SELECT p.email FROM Memberships m JOIN People p ON m.personId = p.id WHERE m.role = 'superadmin' AND m.companyId = $1", [companyId])
     const adminEmails = admins.rows.map(a => a.email).join(',')
@@ -306,6 +346,34 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
 })
 
 // ---- Helpers and per-person hours -----------------------------------
+
+// Records a helper on a ticket, notes it in the history and emails them.
+// The caller has already checked the person may be added.
+async function addHelperToTicket({ ticket, agent, byName, companyId }) {
+  await pool.query('INSERT INTO TicketHelpers (ticketId, agentName, addedBy) VALUES ($1, $2, $3)', [ticket.id, agent.name, byName])
+  await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Helper added: ${agent.name}`, byName])
+  if (!agent.email) return
+  const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId, clientOrgId: ticket.clientorgid })
+  sendEmail(
+    agent.email,
+    `You were added as a helper on ${ticket.ticketid}`,
+    `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        ${EMAIL_LOGO}
+        <h1 style="color: #0A2540;">You were added as a helper</h1>
+        <p>${byName} asked you to help on this ticket. ${ticket.assignedto ? `${ticket.assignedto} is the owner.` : ''}</p>
+        <table style="width: 100%; border-collapse: collapse;">
+          <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${ticket.ticketid}</td></tr>
+          <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Title</strong></td><td style="padding: 8px;">${ticket.title}</td></tr>
+        </table>
+        <br/>
+        <p style="color: #64748B; font-size: 12px;">You can comment on it and log your own hours. KrishaSure · Powered by Krisha Solutions</p>
+      </div>
+    `,
+    null,
+    replyFromAddress
+  )
+}
 // A ticket has one owner and may have helpers. The owner, an admin, or
 // a manager of the owner can add or remove helpers; a helper can also
 // take themselves off. Helpers see the ticket, comment, and log their
@@ -360,32 +428,7 @@ router.post('/:id/helpers', authenticateToken, requireNotClient, async (req, res
       return res.status(400).json({ error: `A ticket can have up to ${MAX_HELPERS} helpers.` })
     }
 
-    await pool.query('INSERT INTO TicketHelpers (ticketId, agentName, addedBy) VALUES ($1, $2, $3)', [ticket.id, agentName, name])
-    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Helper added: ${agentName}`, name])
-
-    const helperEmail = agentResult.rows[0].email
-    if (helperEmail) {
-      const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId, clientOrgId: ticket.clientorgid })
-      sendEmail(
-        helperEmail,
-        `You were added as a helper on ${ticket.ticketid}`,
-        `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            ${EMAIL_LOGO}
-            <h1 style="color: #0A2540;">You were added as a helper</h1>
-            <p>${name} asked you to help on this ticket. ${ticket.assignedto ? `${ticket.assignedto} is the owner.` : ''}</p>
-            <table style="width: 100%; border-collapse: collapse;">
-              <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${ticket.ticketid}</td></tr>
-              <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Title</strong></td><td style="padding: 8px;">${ticket.title}</td></tr>
-            </table>
-            <br/>
-            <p style="color: #64748B; font-size: 12px;">You can comment on it and log your own hours. KrishaSure · Powered by Krisha Solutions</p>
-          </div>
-        `,
-        null,
-        replyFromAddress
-      )
-    }
+    await addHelperToTicket({ ticket, agent: agentResult.rows[0], byName: name, companyId })
 
     res.json({ message: `${agentName} is now helping on this ticket.`, helpers: await listHelpers(pool, ticket.id) })
   } catch (err) {
