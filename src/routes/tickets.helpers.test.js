@@ -14,13 +14,14 @@ const agents = [
   { name: 'Sup', email: 'sup@x.com', manageremail: null, skills: 'Network' }
 ]
 const roles = { 'sup@x.com': 'supplier' }
-let ticket, helpers, hours, history, emails
+let ticket, helpers, hours, history, emails, created
 function reset() {
   ticket = { id: 7, ticketid: 'KS-007', title: 'Server room', category: 'General', assignedto: 'Ann', status: 'Open/Assigned', clientemail: 'c@x.com', clientorgid: null, companyid: 5 }
   helpers = []
   hours = []
   history = []
   emails = []
+  created = []
 }
 const fakePool = {
   query: async (sql, params = []) => {
@@ -29,6 +30,7 @@ const fakePool = {
     if (/^SELECT name, email, managerEmail FROM Agents/i.test(q) || /^SELECT id, name, email, managerEmail FROM Agents/i.test(q)) return { rows: agents }
     if (/^SELECT skills FROM Agents/i.test(q)) return { rows: [{ skills: agents.find(a => a.email === params[0])?.skills || null }] }
     if (/^SELECT name FROM Agents WHERE LOWER\(email\)/i.test(q)) { const a = agents.find(x => x.email === String(params[0]).toLowerCase()); return { rows: a ? [{ name: a.name }] : [] } }
+    if (/^SELECT name, email FROM Agents WHERE name = ANY/i.test(q)) return { rows: agents.filter(a => params[0].includes(a.name)) }
     if (/^SELECT name, email FROM Agents WHERE name/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a ? [a] : [] } }
     if (/FROM Agents a JOIN People p/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a && roles[a.email] ? [{ skills: a.skills, role: roles[a.email] }] : [] } }
     if (/^SELECT 1 FROM TicketHelpers/i.test(q)) return { rows: helpers.some(h => params[1].includes(h)) ? [{}] : [] }
@@ -38,6 +40,9 @@ const fakePool = {
     if (/^INSERT INTO TicketHistory/i.test(q)) { history.push(params[1]); return { rows: [] } }
     if (/^INSERT INTO HoursLog/i.test(q)) { hours.push({ hoursspent: String(params[1]), loggedby: params[2], note: params[3], loggedat: new Date(), name: agents.find(a => a.email === params[2])?.name || params[2] }); return { rows: [] } }
     if (/FROM HoursLog h/i.test(q)) return { rows: hours }
+    if (/^INSERT INTO Tickets /i.test(q)) { created.push(params); return { rows: [{ id: 99 }] } }
+    if (/FROM Memberships m JOIN People p/i.test(q)) return { rows: [] }
+    if (/^SELECT email FROM Agents WHERE name/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a ? [{ email: a.email }] : [] } }
     if (/FROM ClientOrganizations|FROM SupportEmails|supportEmail/i.test(q)) return { rows: [] }
     throw new Error('unexpected query: ' + q.slice(0, 90))
   }
@@ -45,6 +50,7 @@ const fakePool = {
 const set = (rel, exports) => { const p = require.resolve(path.join(__dirname, rel)); require.cache[p] = { id: p, filename: p, loaded: true, exports } }
 set('../config/db', { pool: fakePool, connectDB: async () => {} })
 set('../config/email', { sendEmail: (...a) => { emails.push(a[0]) } })
+set('../utils/ticketId', { generateTicketId: async () => 'KS-100' })
 set('../utils/supportEmail', { getTicketReplyFromAddress: async () => null })
 const router = require('./tickets')
 const handler = (method, route) => {
@@ -139,4 +145,34 @@ test('the hours breakdown shows each person and the total', async () => {
   assert.equal(r.body.totalHours, 6.5)
   assert.deepEqual(r.body.byPerson, [{ name: 'Ann', hours: 3.5 }, { name: 'Tom', hours: 3 }])
   assert.equal(r.body.entries[0].note, 'Day 1')
+})
+
+const newTicket = (extra = {}) => ({ title: 'Quarterly maintenance', description: 'PCs and servers', category: 'General', priority: 'Medium', assignedTo: 'Ann', clientEmail: 'c@x.com', ...extra })
+
+test('an agent raising a ticket can add helpers at the same time', async () => {
+  reset()
+  const r = await call('post', '/', U('Meera'), { body: newTicket({ helpers: ['Tom', 'Zed'] }) })
+  assert.equal(r.status, 201)
+  assert.equal(created.length, 1)
+  assert.deepEqual(helpers.sort(), ['Tom', 'Zed'])
+  assert.deepEqual(history.sort(), ['Helper added: Tom', 'Helper added: Zed'])
+  assert.ok(emails.includes('tom@x.com') && emails.includes('zed@x.com'))
+})
+
+test('helpers at creation: agents only, needs an owner, not the owner, real team members, no half-made ticket', async () => {
+  reset()
+  assert.equal((await call('post', '/', admin, { body: newTicket({ helpers: ['Tom'] }) })).status, 403)
+  assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ assignedTo: '', helpers: ['Tom'] }) })).status, 400)
+  assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ helpers: ['Ann'] }) })).status, 400)
+  assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ helpers: ['Nobody'] }) })).status, 404)
+  assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ helpers: ['Sup'] }) })).status, 400)
+  assert.equal(created.length, 0)
+  assert.deepEqual(helpers, [])
+})
+
+test('a ticket with no helpers is raised exactly as before', async () => {
+  reset()
+  assert.equal((await call('post', '/', U('Meera'), { body: newTicket() })).status, 201)
+  assert.equal(created.length, 1)
+  assert.deepEqual(helpers, [])
 })
