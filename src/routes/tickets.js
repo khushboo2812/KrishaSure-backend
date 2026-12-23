@@ -11,12 +11,20 @@ const { getAgentTicketScope, isAssignedToAgent } = require('../utils/agentScope'
 const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCategories, userCanSeeTicket } = require('../utils/suppliers')
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
+const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
 
 // A supplier only reaches tickets in their own categories and a client
 // only their own tickets; anything else answers 404, same as a ticket
 // from another company.
 async function hiddenFromUser(user, ticket) {
   return !(await userCanSeeTicket(pool, user, ticket))
+}
+
+// The names of the ticket's helpers, as an array on every row. Staffing
+// is internal, so clients never see it (forViewer).
+const HELPERS_COLUMN = `COALESCE((SELECT array_agg(h.agentName ORDER BY h.agentName) FROM TicketHelpers h WHERE h.ticketId = t.id), ARRAY[]::text[]) AS helpers`
+function forViewer(user, row) {
+  return user.role === 'client' ? { ...row, helpers: [] } : row
 }
 
 // A ticket may only be handed to a supplier whose categories include
@@ -40,17 +48,18 @@ router.get('/', authenticateToken, async (req, res) => {
     const ownEmailOnly = req.user.role === 'client' ? req.user.email : null
     const agentAssignees = await getAgentTicketScope(pool, req.user)
     const result = await pool.query(
-      `SELECT t.*, p.name AS clientName
+      `SELECT t.*, p.name AS clientName, ${HELPERS_COLUMN}
        FROM Tickets t
        LEFT JOIN People p ON LOWER(p.email) = LOWER(t.clientEmail)
        WHERE t.companyId = $1
          AND ($2::text[] IS NULL OR t.category = ANY($2::text[]))
          AND ($3::text IS NULL OR LOWER(t.clientEmail) = LOWER($3::text))
-         AND ($4::text[] IS NULL OR t.assignedTo = ANY($4::text[]))
+         AND ($4::text[] IS NULL OR t.assignedTo = ANY($4::text[])
+              OR EXISTS (SELECT 1 FROM TicketHelpers hh WHERE hh.ticketId = t.id AND hh.agentName = ANY($4::text[])))
        ORDER BY t.createdAt DESC`,
       [companyId, supplierCategories, ownEmailOnly, agentAssignees]
     )
-    res.json(result.rows)
+    res.json(result.rows.map(r => forViewer(req.user, r)))
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -61,7 +70,7 @@ router.get('/:id', authenticateToken, async (req, res) => {
     const { id } = req.params
     const { companyId } = req.user
     const result = await pool.query(
-      `SELECT t.*, p.name AS clientName
+      `SELECT t.*, p.name AS clientName, ${HELPERS_COLUMN}
        FROM Tickets t
        LEFT JOIN People p ON LOWER(p.email) = LOWER(t.clientEmail)
        WHERE t.id = $1 AND t.companyId = $2`,
@@ -70,7 +79,7 @@ router.get('/:id', authenticateToken, async (req, res) => {
     if (result.rows.length === 0 || await hiddenFromUser(req.user, result.rows[0])) {
       return res.status(404).json({ error: 'Ticket not found' })
     }
-    res.json(result.rows[0])
+    res.json(forViewer(req.user, result.rows[0]))
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -209,6 +218,11 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
       [status, assignedTo, resolvedAt, id, companyId]
     )
 
+    // Whoever becomes the owner stops being a helper on the same ticket.
+    if (assigneeChanging && assignedTo) {
+      await pool.query('DELETE FROM TicketHelpers WHERE ticketId = $1 AND agentName = $2', [id, assignedTo])
+    }
+
     if (status === "Resolved" && hoursSpent) {
       await pool.query(
         'INSERT INTO HoursLog (ticketId, hoursSpent, loggedBy) VALUES ($1, $2, $3)',
@@ -286,6 +300,173 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
     }
 
     res.json({ message: 'Ticket updated successfully!!' })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ---- Helpers and per-person hours -----------------------------------
+// A ticket has one owner and may have helpers. The owner, an admin, or
+// a manager of the owner can add or remove helpers; a helper can also
+// take themselves off. Helpers see the ticket, comment, and log their
+// own hours, but only the owner resolves it.
+
+async function loadTicketFor(req, res) {
+  const ticketResult = await pool.query('SELECT * FROM Tickets WHERE id = $1 AND companyId = $2', [req.params.id, req.user.companyId])
+  const ticket = ticketResult.rows[0]
+  if (!ticket || await hiddenFromUser(req.user, ticket)) {
+    res.status(404).json({ error: 'Ticket not found' })
+    return null
+  }
+  return ticket
+}
+
+// Admins, the owner, or someone whose team the owner is on.
+async function canManageHelpers(user, ticket) {
+  if (user.role === 'superadmin' || user.role === 'platform_owner') return true
+  if (await isAssignedToAgent(pool, user, ticket)) return true
+  const scope = await getAgentTicketScope(pool, user)
+  return !!(scope && ticket.assignedto && scope.includes(ticket.assignedto))
+}
+
+router.post('/:id/helpers', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { companyId, name } = req.user
+    const agentName = String(req.body.agentName || '').trim()
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    if (!(await canManageHelpers(req.user, ticket))) {
+      return res.status(403).json({ error: 'Only the ticket\'s owner, their manager or an admin can add helpers.' })
+    }
+    if (!agentName) return res.status(400).json({ error: 'Choose who should help.' })
+    if (ticket.status === 'Resolved') {
+      return res.status(400).json({ error: 'A resolved ticket can\'t get new helpers. Reopen it first.' })
+    }
+    if (agentName === ticket.assignedto) {
+      return res.status(400).json({ error: `${agentName} already owns this ticket.` })
+    }
+    const agentResult = await pool.query('SELECT name, email FROM Agents WHERE name = $1 AND companyId = $2', [agentName, companyId])
+    if (agentResult.rows.length === 0) {
+      return res.status(404).json({ error: 'That person isn\'t on your team.' })
+    }
+    if (!(await assigneeCanTake(agentName, companyId, ticket.category))) {
+      return res.status(400).json({ error: `${agentName} is a supplier who doesn't cover the ${ticket.category} category` })
+    }
+    const existing = await listHelpers(pool, ticket.id)
+    if (existing.includes(agentName)) {
+      return res.status(400).json({ error: `${agentName} is already helping on this ticket.` })
+    }
+    if (existing.length >= MAX_HELPERS) {
+      return res.status(400).json({ error: `A ticket can have up to ${MAX_HELPERS} helpers.` })
+    }
+
+    await pool.query('INSERT INTO TicketHelpers (ticketId, agentName, addedBy) VALUES ($1, $2, $3)', [ticket.id, agentName, name])
+    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Helper added: ${agentName}`, name])
+
+    const helperEmail = agentResult.rows[0].email
+    if (helperEmail) {
+      const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId, clientOrgId: ticket.clientorgid })
+      sendEmail(
+        helperEmail,
+        `You were added as a helper on ${ticket.ticketid}`,
+        `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            ${EMAIL_LOGO}
+            <h1 style="color: #0A2540;">You were added as a helper</h1>
+            <p>${name} asked you to help on this ticket. ${ticket.assignedto ? `${ticket.assignedto} is the owner.` : ''}</p>
+            <table style="width: 100%; border-collapse: collapse;">
+              <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${ticket.ticketid}</td></tr>
+              <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Title</strong></td><td style="padding: 8px;">${ticket.title}</td></tr>
+            </table>
+            <br/>
+            <p style="color: #64748B; font-size: 12px;">You can comment on it and log your own hours. KrishaSure · Powered by Krisha Solutions</p>
+          </div>
+        `,
+        null,
+        replyFromAddress
+      )
+    }
+
+    res.json({ message: `${agentName} is now helping on this ticket.`, helpers: await listHelpers(pool, ticket.id) })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+router.delete('/:id/helpers/:agentName', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { name } = req.user
+    const agentName = String(req.params.agentName || '').trim()
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    const ownName = await actorAgentName(pool, req.user)
+    if (agentName !== ownName && !(await canManageHelpers(req.user, ticket))) {
+      return res.status(403).json({ error: 'Only the ticket\'s owner, their manager or an admin can remove helpers.' })
+    }
+    const removed = await pool.query('DELETE FROM TicketHelpers WHERE ticketId = $1 AND agentName = $2', [ticket.id, agentName])
+    if (removed.rowCount === 0) {
+      return res.status(404).json({ error: `${agentName} isn't a helper on this ticket.` })
+    }
+    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Helper removed: ${agentName}`, name])
+    res.json({ message: `${agentName} is no longer helping on this ticket.`, helpers: await listHelpers(pool, ticket.id) })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Hours logged on this ticket, per person and in total. Staff only: a
+// client sees their contract balance, not who spent what.
+router.get('/:id/hours', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    const result = await pool.query(
+      `SELECT h.hoursSpent, h.note, h.loggedAt, COALESCE(a.name, p.name, h.loggedBy) AS name
+       FROM HoursLog h
+       LEFT JOIN Agents a ON LOWER(a.email) = LOWER(h.loggedBy) AND a.companyId = $2
+       LEFT JOIN People p ON LOWER(p.email) = LOWER(h.loggedBy)
+       WHERE h.ticketId = $1
+       ORDER BY h.loggedAt ASC`,
+      [ticket.id, req.user.companyId]
+    )
+    const entries = result.rows.map(r => ({ hours: parseFloat(r.hoursspent), note: r.note || null, loggedAt: r.loggedat, name: r.name }))
+    const byName = {}
+    for (const e of entries) byName[e.name] = (byName[e.name] || 0) + e.hours
+    const byPerson = Object.entries(byName).map(([name, hours]) => ({ name, hours: Math.round(hours * 100) / 100 })).sort((x, y) => y.hours - x.hours)
+    const totalHours = Math.round(entries.reduce((sum, e) => sum + e.hours, 0) * 100) / 100
+    res.json({ totalHours, byPerson, entries })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// The owner, a helper, or an admin logs their own time while the job is
+// still open. Counts toward the client's contract hours and the person's
+// own Agent Performance, like hours logged on resolve.
+router.post('/:id/hours', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { email } = req.user
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    const hours = parseHours(req.body.hours)
+    if (hours === null) {
+      return res.status(400).json({ error: 'Enter hours between 0.01 and 24 for each entry.' })
+    }
+    const note = String(req.body.note || '').trim()
+    if (note.length > 200) {
+      return res.status(400).json({ error: 'Keep the note to 200 characters or fewer.' })
+    }
+    if (ticket.status === 'Resolved') {
+      return res.status(400).json({ error: 'This ticket is resolved. Reopen it to log more hours.' })
+    }
+    const isAdmin = req.user.role === 'superadmin' || req.user.role === 'platform_owner'
+    const ownName = await actorAgentName(pool, req.user)
+    const helpers = await listHelpers(pool, ticket.id)
+    if (!isAdmin && ownName !== ticket.assignedto && !helpers.includes(ownName)) {
+      return res.status(403).json({ error: 'Only the owner or a helper on this ticket can log hours on it.' })
+    }
+    await pool.query('INSERT INTO HoursLog (ticketId, hoursSpent, loggedBy, note) VALUES ($1, $2, $3, $4)', [ticket.id, hours, email, note || null])
+    res.json({ message: `Logged ${hours} hour${hours === 1 ? '' : 's'}.` })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
