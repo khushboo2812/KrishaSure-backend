@@ -12,8 +12,9 @@ const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCatego
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
 const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
-const { parseSchedule, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
+const { parseSchedule, parseEndsAt, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
 const { resolveRepeat } = require('../utils/repeatOptions')
+const { parseNotifyEmails, notifyClients, toText, fromText } = require('../utils/clientNotice')
 const { getTicketBusinessHours } = require('../utils/pendingTickets')
 
 // A supplier only reaches tickets in their own categories and a client
@@ -139,7 +140,9 @@ router.post('/', authenticateToken, async (req, res) => {
     // something a client sets.
     let schedule = { scheduledFor: null }
     let repeat = null
-    if (req.body.scheduledFor || req.body.recurrence || req.body.repeatOptionId) {
+    let repeatEndsAt = null
+    let notify = []
+    if (req.body.scheduledFor || req.body.recurrence || req.body.repeatOptionId || req.body.notifyClient) {
       if (req.user.role !== 'agent' && req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
         return res.status(403).json({ error: 'Only agents and admins can schedule work.' })
       }
@@ -149,7 +152,16 @@ router.post('/', authenticateToken, async (req, res) => {
         const picked = await resolveRepeat(pool, companyId, req.body, null)
         if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
         repeat = picked.repeat
+        const end = parseEndsAt(req.body.repeatEndsAt, schedule.scheduledFor)
+        if (end.error) return res.status(400).json({ error: end.error })
+        repeatEndsAt = end.endsAt
+      } else if (req.body.repeatEndsAt) {
+        return res.status(400).json({ error: 'Choose a repeat before setting an end date.' })
       }
+      const parsedNotify = parseNotifyEmails(req.body.notifyClient)
+      if (parsedNotify.error) return res.status(400).json({ error: parsedNotify.error })
+      if (parsedNotify.emails.length > 0 && !schedule.scheduledFor) return res.status(400).json({ error: 'Pick a scheduled time before choosing who to notify.' })
+      notify = parsedNotify.emails
     }
 
     const ticketId = await generateTicketId(pool)
@@ -161,8 +173,8 @@ const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 // whoever picks up the ticket isn't starting from zero. Stored as-is;
 // an empty/absent conversation is just null, nothing to validate.
 const insertResult = await pool.query(
-  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id',
-  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null]
+  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit, recurrenceEndsAt, notifyEmails) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id',
+  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeatEndsAt, toText(notify)]
 )
 const newTicketDbId = insertResult.rows[0].id
 if (repeat) {
@@ -212,6 +224,10 @@ const agentEmail = agentResult.rows[0]?.email
       adminEmails,
       replyFromAddress
     )
+
+    if (notify.length > 0) {
+      await notifyClients(pool, { notifyEmails: toText(notify), ticketId, title, whenText: formatWhen(schedule.scheduledFor, scheduleTimeZone), companyId, clientOrgId: clientOrgId || null, kind: 'planned' })
+    }
 
     if (agentEmail) {
       const hadAiConversation = aiConversation && aiConversation.length > 0
@@ -575,23 +591,78 @@ router.put('/:id/schedule', authenticateToken, requireNotClient, async (req, res
     }
     const schedule = parseSchedule(req.body)
     if (schedule.error) return res.status(400).json({ error: schedule.error })
+    // Who to notify: not sending notifyClient keeps the list (unless the
+    // schedule is being removed); sending an empty one clears it.
+    const before = fromText(ticket.notifyemails)
+    let notifyList = schedule.scheduledFor ? before : []
+    if (req.body.notifyClient !== undefined) {
+      const parsedNotify = parseNotifyEmails(req.body.notifyClient)
+      if (parsedNotify.error) return res.status(400).json({ error: parsedNotify.error })
+      if (parsedNotify.emails.length > 0 && !schedule.scheduledFor) return res.status(400).json({ error: 'Pick a scheduled time before choosing who to notify.' })
+      notifyList = parsedNotify.emails
+    }
     let repeat = null
+    let repeatEndsAt = null
     if (schedule.wantsRepeat) {
       const picked = await resolveRepeat(pool, companyId, req.body, ticket)
       if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
       repeat = picked.repeat
+      // Not sending repeatEndsAt leaves the current end date as it is; sending null or '' removes it.
+      const end = parseEndsAt(req.body.repeatEndsAt === undefined ? ticket.recurrenceendsat : req.body.repeatEndsAt, schedule.scheduledFor)
+      if (end.error) return res.status(400).json({ error: end.error })
+      repeatEndsAt = end.endsAt
+    } else if (req.body.repeatEndsAt) {
+      return res.status(400).json({ error: 'Choose a repeat before setting an end date.' })
     }
 
     await pool.query(
-      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceEvery = $3, recurrenceUnit = $4, recurrenceSeriesId = $5, scheduledReminderSentAt = NULL WHERE id = $6 AND companyId = $7',
-      [schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeat ? (ticket.recurrenceseriesid || ticket.id) : null, ticket.id, companyId]
+      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceEvery = $3, recurrenceUnit = $4, recurrenceSeriesId = $5, recurrenceEndsAt = $6, notifyEmails = $7, scheduledReminderSentAt = NULL WHERE id = $8 AND companyId = $9',
+      [schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeat ? (ticket.recurrenceseriesid || ticket.id) : null, repeatEndsAt, toText(notifyList), ticket.id, companyId]
     )
     const timeZone = schedule.scheduledFor ? ((await getTicketBusinessHours(ticket))?.timezone || 'UTC') : null
     const action = schedule.scheduledFor
       ? `Scheduled for ${formatWhen(schedule.scheduledFor, timeZone)}${repeat ? `, repeats: ${repeat.name}` : ''}`
       : 'Schedule removed'
     await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, action, name])
-    res.json({ message: action, scheduledFor: schedule.scheduledFor, recurrence: repeat ? repeat.name : null })
+
+    // New addresses are told straight away; addresses already on the list
+    // are told if the time changed. (The 24-hour reminder runs again for
+    // the new time, because the schedule was reset above.)
+    if (schedule.scheduledFor && notifyList.length > 0) {
+      const whenText = formatWhen(schedule.scheduledFor, timeZone)
+      const added = notifyList.filter(e => !before.includes(e))
+      const timeChanged = !!ticket.scheduledfor && new Date(ticket.scheduledfor).getTime() !== schedule.scheduledFor.getTime()
+      const kept = timeChanged ? notifyList.filter(e => before.includes(e)) : []
+      const base = { ticketId: ticket.ticketid, title: ticket.title, whenText, companyId, clientOrgId: ticket.clientorgid || null }
+      if (added.length > 0) await notifyClients(pool, { ...base, notifyEmails: toText(added), kind: 'planned' })
+      if (kept.length > 0) await notifyClients(pool, { ...base, notifyEmails: toText(kept), kind: 'rescheduled' })
+      const told = [...added, ...kept]
+      if (told.length > 0) await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Client notified: ${told.join(', ')}`, name])
+    }
+    res.json({ message: action, scheduledFor: schedule.scheduledFor, recurrence: repeat ? repeat.name : null, notifyClient: notifyList })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Email the client contacts on a scheduled ticket now (for example after
+// a phone call changed the plan). Same people as the schedule: an admin,
+// the owner, or the owner's manager.
+router.post('/:id/notify-client', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { companyId, name } = req.user
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    if (!(await canManageHelpers(req.user, ticket))) {
+      return res.status(403).json({ error: 'Only the ticket\'s owner, their manager or an admin can email the client.' })
+    }
+    if (ticket.status === 'Resolved') return res.status(400).json({ error: 'This ticket is resolved.' })
+    const emails = fromText(ticket.notifyemails)
+    if (!ticket.scheduledfor || emails.length === 0) return res.status(400).json({ error: 'Add a client email address to this scheduled ticket first.' })
+    const timeZone = (await getTicketBusinessHours(ticket))?.timezone || 'UTC'
+    await notifyClients(pool, { notifyEmails: ticket.notifyemails, ticketId: ticket.ticketid, title: ticket.title, whenText: formatWhen(ticket.scheduledfor, timeZone), companyId, clientOrgId: ticket.clientorgid || null, kind: 'planned' })
+    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Client notified: ${emails.join(', ')}`, name])
+    res.json({ message: `Email sent to ${emails.length === 1 ? emails[0] : `${emails.length} addresses`}.`, notified: emails })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
