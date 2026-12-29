@@ -89,8 +89,10 @@ const platformReportRoutes = require('./routes/platformReports')
 app.use('/api/platform/reports', platformReportRoutes)
 const businessHoursRoutes = require('./routes/businessHours')
 const repeatOptionRoutes = require('./routes/repeatOptions')
+const recurringJobRoutes = require('./routes/recurringJobs')
 app.use('/api/business-hours', businessHoursRoutes)
 app.use('/api/repeat-options', repeatOptionRoutes)
+app.use('/api/recurring-jobs', recurringJobRoutes)
 
 // Checks every company sitting over its user limit and locks out the
 // extras once their 30-working-day grace period has expired (see
@@ -132,3 +134,10 @@ const { runScheduledReminders } = require('./utils/scheduledWork')
 const SCHEDULED_REMINDER_INTERVAL_MS = 15 * 60 * 1000
 setTimeout(() => runScheduledReminders().catch(err => console.error('Scheduled reminder run failed:', err.message)), 180 * 1000)
 setInterval(() => runScheduledReminders().catch(err => console.error('Scheduled reminder run failed:', err.message)), SCHEDULED_REMINDER_INTERVAL_MS)
+
+// Recurring jobs (Settings): raises each job's next ticket a few days
+// before it is due (see utils/recurringJobs.js) — every 15 minutes.
+const { runRecurringJobs } = require('./utils/recurringJobs')
+const RECURRING_JOB_INTERVAL_MS = 15 * 60 * 1000
+setTimeout(() => runRecurringJobs().catch(err => console.error('Recurring jobs run failed:', err.message)), 210 * 1000)
+setInterval(() => runRecurringJobs().catch(err => console.error('Recurring jobs run failed:', err.message)), RECURRING_JOB_INTERVAL_MS)
