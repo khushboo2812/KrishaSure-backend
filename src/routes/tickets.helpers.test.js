@@ -161,9 +161,9 @@ test('an agent raising a ticket can add helpers at the same time', async () => {
   assert.ok(emails.includes('tom@x.com') && emails.includes('zed@x.com'))
 })
 
-test('helpers at creation: agents only, needs an owner, not the owner, real team members, no half-made ticket', async () => {
+test('helpers at creation: agents and admins only, needs an owner, not the owner, real team members, no half-made ticket', async () => {
   reset()
-  assert.equal((await call('post', '/', admin, { body: newTicket({ helpers: ['Tom'] }) })).status, 403)
+  assert.equal((await call('post', '/', U('Cli', 'client'), { body: newTicket({ helpers: ['Tom'] }) })).status, 403)
   assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ assignedTo: '', helpers: ['Tom'] }) })).status, 400)
   assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ helpers: ['Ann'] }) })).status, 400)
   assert.equal((await call('post', '/', U('Meera'), { body: newTicket({ helpers: ['Nobody'] }) })).status, 404)
@@ -200,4 +200,11 @@ test('hand-over rules: only a helper, only by owner/manager/admin, not once reso
   assert.equal((await call('post', '/:id/make-owner', U('Meera'), { body: { agentName: 'Tom' } })).status, 200)
   reset(); helpers = ['Tom']; ticket.status = 'Resolved'
   assert.equal((await call('post', '/:id/make-owner', admin, { body: { agentName: 'Tom' } })).status, 400)
+})
+
+test('an admin raising a ticket can add helpers too', async () => {
+  reset()
+  const r = await call('post', '/', admin, { body: newTicket({ helpers: ['Tom', 'Zed'] }) })
+  assert.equal(r.status, 201)
+  assert.deepEqual(helpers.sort(), ['Tom', 'Zed'])
 })

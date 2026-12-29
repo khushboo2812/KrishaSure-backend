@@ -97,7 +97,7 @@ router.post('/', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: `${assignedTo} is a supplier who doesn't cover the ${category} category` })
     }
 
-    // An agent raising a ticket can name the owner and also bring in
+    // An agent or admin raising a ticket can name the owner and also bring in
     // helpers straight away (e.g. a maintenance job with several
     // engineers). Everything is checked before the ticket is created, so
     // a bad name never leaves a half-set-up ticket behind.
@@ -106,8 +106,8 @@ router.post('/', authenticateToken, async (req, res) => {
       : []
     let helperAgents = []
     if (helperNames.length > 0) {
-      if (req.user.role !== 'agent') {
-        return res.status(403).json({ error: 'Only agents can add helpers when raising a ticket.' })
+      if (req.user.role !== 'agent' && req.user.role !== 'superadmin') {
+        return res.status(403).json({ error: 'Only agents and admins can add helpers when raising a ticket.' })
       }
       if (!assignedTo) {
         return res.status(400).json({ error: 'Choose an owner before adding helpers.' })
