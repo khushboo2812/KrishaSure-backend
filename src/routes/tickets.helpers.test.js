@@ -208,3 +208,10 @@ test('an admin raising a ticket can add helpers too', async () => {
   assert.equal(r.status, 201)
   assert.deepEqual(helpers.sort(), ['Tom', 'Zed'])
 })
+
+test('the platform owner viewing a company can add helpers when raising a ticket', async () => {
+  reset()
+  const r = await call('post', '/', { role: 'platform_owner', email: 'owner@x.com', name: 'Owner', companyId: 5 }, { body: newTicket({ helpers: ['Tom'] }) })
+  assert.equal(r.status, 201)
+  assert.deepEqual(helpers, ['Tom'])
+})
