@@ -35,7 +35,9 @@ const fakePool = {
     if (/FROM Agents a JOIN People p/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a && roles[a.email] ? [{ skills: a.skills, role: roles[a.email] }] : [] } }
     if (/^SELECT 1 FROM TicketHelpers/i.test(q)) return { rows: helpers.some(h => params[1].includes(h)) ? [{}] : [] }
     if (/^SELECT agentName FROM TicketHelpers/i.test(q)) return { rows: [...helpers].sort().map(h => ({ agentname: h })) }
-    if (/^INSERT INTO TicketHelpers/i.test(q)) { helpers.push(params[1]); return { rows: [] } }
+    if (/^UPDATE Tickets SET assignedTo/i.test(q)) { ticket.assignedto = params[0]; return { rows: [] } }
+    if (/^INSERT INTO TicketHelpers (?!.*ON CONFLICT)/i.test(q)) { helpers.push(params[1]); return { rows: [] } }
+    if (/^INSERT INTO TicketHelpers .* ON CONFLICT/i.test(q)) { if (!helpers.includes(params[1])) helpers.push(params[1]); return { rows: [] } }
     if (/^DELETE FROM TicketHelpers/i.test(q)) { const before = helpers.length; helpers = helpers.filter(h => h !== params[1]); return { rows: [], rowCount: before - helpers.length } }
     if (/^INSERT INTO TicketHistory/i.test(q)) { history.push(params[1]); return { rows: [] } }
     if (/^INSERT INTO HoursLog/i.test(q)) { hours.push({ hoursspent: String(params[1]), loggedby: params[2], note: params[3], loggedat: new Date(), name: agents.find(a => a.email === params[2])?.name || params[2] }); return { rows: [] } }
@@ -175,4 +177,27 @@ test('a ticket with no helpers is raised exactly as before', async () => {
   assert.equal((await call('post', '/', U('Meera'), { body: newTicket() })).status, 201)
   assert.equal(created.length, 1)
   assert.deepEqual(helpers, [])
+})
+
+test('handing the ticket to a helper makes them owner and keeps the old owner on as a helper', async () => {
+  reset()
+  helpers = ['Tom']
+  const r = await call('post', '/:id/make-owner', admin, { body: { agentName: 'Tom' } })
+  assert.equal(r.status, 200)
+  assert.equal(ticket.assignedto, 'Tom')
+  assert.deepEqual(helpers, ['Ann'])
+  assert.deepEqual(history, ['Owner changed to Tom (Ann stays as a helper)'])
+  assert.deepEqual(emails, ['tom@x.com'])
+})
+
+test('hand-over rules: only a helper, only by owner/manager/admin, not once resolved', async () => {
+  reset()
+  helpers = ['Tom']
+  assert.equal((await call('post', '/:id/make-owner', admin, { body: { agentName: 'Zed' } })).status, 400)
+  assert.equal((await call('post', '/:id/make-owner', U('Tom'), { body: { agentName: 'Tom' } })).status, 403)
+  assert.equal((await call('post', '/:id/make-owner', U('Ann'), { body: { agentName: 'Tom' } })).status, 200)
+  reset(); helpers = ['Tom']
+  assert.equal((await call('post', '/:id/make-owner', U('Meera'), { body: { agentName: 'Tom' } })).status, 200)
+  reset(); helpers = ['Tom']; ticket.status = 'Resolved'
+  assert.equal((await call('post', '/:id/make-owner', admin, { body: { agentName: 'Tom' } })).status, 400)
 })

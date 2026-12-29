@@ -457,6 +457,66 @@ router.delete('/:id/helpers/:agentName', authenticateToken, requireNotClient, as
   }
 })
 
+// Hands the ticket to one of its helpers. The helper becomes the owner
+// and the previous owner stays on as a helper, so nobody who was working
+// the job drops off it. Same people as add/remove: an admin, the owner,
+// or the owner's manager.
+router.post('/:id/make-owner', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { companyId, name } = req.user
+    const agentName = String(req.body.agentName || '').trim()
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    if (!(await canManageHelpers(req.user, ticket))) {
+      return res.status(403).json({ error: 'Only the ticket\'s owner, their manager or an admin can hand it over.' })
+    }
+    if (ticket.status === 'Resolved') {
+      return res.status(400).json({ error: 'A resolved ticket can\'t be handed over. Reopen it first.' })
+    }
+    const helpers = await listHelpers(pool, ticket.id)
+    if (!agentName || !helpers.includes(agentName)) {
+      return res.status(400).json({ error: 'Pick one of the ticket\'s helpers.' })
+    }
+    const previousOwner = ticket.assignedto || null
+
+    await pool.query('UPDATE Tickets SET assignedTo = $1 WHERE id = $2 AND companyId = $3', [agentName, ticket.id, companyId])
+    await pool.query('DELETE FROM TicketHelpers WHERE ticketId = $1 AND agentName = $2', [ticket.id, agentName])
+    if (previousOwner) {
+      await pool.query('INSERT INTO TicketHelpers (ticketId, agentName, addedBy) VALUES ($1, $2, $3) ON CONFLICT (ticketId, agentName) DO NOTHING', [ticket.id, previousOwner, name])
+    }
+    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Owner changed to ${agentName}${previousOwner ? ` (${previousOwner} stays as a helper)` : ''}`, name])
+
+    const agentResult = await pool.query('SELECT email FROM Agents WHERE name = $1 AND companyId = $2', [agentName, companyId])
+    const agentEmail = agentResult.rows[0]?.email
+    if (agentEmail) {
+      const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId, clientOrgId: ticket.clientorgid })
+      sendEmail(
+        agentEmail,
+        `Ticket Assigned to You - ${ticket.ticketid}`,
+        `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            ${EMAIL_LOGO}
+            <h1 style="color: #0A2540;">You are now the owner of a ticket</h1>
+            <p>${name} handed this ticket to you${previousOwner ? `. ${previousOwner} stays on as a helper` : ''}.</p>
+            <table style="width: 100%; border-collapse: collapse;">
+              <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${ticket.ticketid}</td></tr>
+              <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Title</strong></td><td style="padding: 8px;">${ticket.title}</td></tr>
+            </table>
+            <br/>
+            <p style="color: #64748B; font-size: 12px;">KrishaSure · Powered by Krisha Solutions</p>
+          </div>
+        `,
+        null,
+        replyFromAddress
+      )
+    }
+
+    res.json({ message: `${agentName} now owns this ticket.`, assignedTo: agentName, helpers: await listHelpers(pool, ticket.id) })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // Hours logged on this ticket, per person and in total. Staff only: a
 // client sees their contract balance, not who spent what.
 router.get('/:id/hours', authenticateToken, requireNotClient, async (req, res) => {
