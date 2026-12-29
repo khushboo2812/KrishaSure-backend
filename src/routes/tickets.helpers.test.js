@@ -32,6 +32,7 @@ function reset() {
 const fakePool = {
   query: async (sql, params = []) => {
     const q = sql.replace(/\s+/g, ' ').trim()
+    if (/^SELECT t\.\*, p\.name AS clientName/i.test(q) && /WHERE t\.id = \$1/i.test(q)) return { rows: String(params[0]) === '7' ? [{ ...ticket, helpers: [...helpers] }] : [] }
     if (/^SELECT \* FROM Tickets WHERE id = \$1 AND companyId = \$2/i.test(q)) return { rows: String(params[0]) === '7' ? [{ ...ticket }] : [] }
     if (/^SELECT name, email, managerEmail FROM Agents/i.test(q) || /^SELECT id, name, email, managerEmail FROM Agents/i.test(q)) return { rows: agents }
     if (/^SELECT skills FROM Agents/i.test(q)) return { rows: [{ skills: agents.find(a => a.email === params[0])?.skills || null }] }
@@ -460,4 +461,18 @@ test('make a recurring job: admins only, needs a repeat, not resolved, not past 
   reset(); repeating(); ticket.category = 'Gone'
   const bad = await call('post', '/:id/make-recurring-job', admin)
   assert.equal(bad.status, 400); assert.equal(ticket.recurrence, 'Every 6 months')
+})
+
+test('a notified client can open the ticket, without the staffing or the other addresses; a stranger cannot', async () => {
+  reset(); helpers = ['Tom']
+  Object.assign(ticket, { clientemail: 'boss@x.com', notifyemails: 'ops@globex.com,it@globex.com' })
+  const client = e => ({ role: 'client', email: e, name: 'Client', companyId: 5 })
+  const ok = await call('get', '/:id', client('ops@globex.com'))
+  assert.equal(ok.status, 200); assert.equal(ok.body.ticketid, 'KS-007')
+  assert.deepEqual(ok.body.helpers, []); assert.equal(ok.body.notifyemails, null) // nothing internal, and no one else's address
+  const stranger = await call('get', '/:id', client('other@globex.com'))
+  assert.equal(stranger.status, 404)
+  // Staff still see it all.
+  const staff = await call('get', '/:id', admin)
+  assert.deepEqual(staff.body.helpers, ['Tom']); assert.equal(staff.body.notifyemails, 'ops@globex.com,it@globex.com')
 })
