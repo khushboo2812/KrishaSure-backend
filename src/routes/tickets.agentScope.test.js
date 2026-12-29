@@ -16,7 +16,7 @@ const fakePool = {
       ] }
     }
     if (/^SELECT skills FROM Agents/i.test(q)) return { rows: [] }
-    if (/^SELECT t\.\*, p\.name AS clientName FROM Tickets t/i.test(q) && /ORDER BY/i.test(q)) { listParams = params; return { rows: [] } }
+    if (/^SELECT t\.\*, p\.name AS clientName, .* FROM Tickets t/i.test(q) && /ORDER BY/i.test(q)) { listParams = params; return { rows: [] } }
     throw new Error('unexpected query: ' + q.slice(0, 80))
   }
 }

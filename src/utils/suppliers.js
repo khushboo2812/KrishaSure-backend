@@ -4,6 +4,7 @@
 // only ever sees, or is assigned, tickets whose category is in it.
 
 const { getAgentTicketScope } = require('./agentScope')
+const { isHelperOnTicket } = require('./ticketHelpers')
 
 function parseCategories(skills) {
   return (skills || '').split(',').map(s => s.trim()).filter(Boolean)
@@ -54,10 +55,11 @@ async function userCanSeeTicket(pool, user, ticket, { skipAgentScope = false } =
   if (!clientCanSeeTicket(user, ticket)) return false
   const categories = await getSupplierCategories(pool, user)
   if (!supplierCanSeeCategory(categories, ticket.category)) return false
-  // An agent only reaches their own tickets and their team's.
+  // An agent only reaches their own tickets and their team's,
   if (!skipAgentScope) {
     const scope = await getAgentTicketScope(pool, user)
-    if (scope && !scope.includes(ticket.assignedto)) return false
+    // ...and tickets where they (or someone on their team) is a helper.
+    if (scope && !scope.includes(ticket.assignedto) && !(await isHelperOnTicket(pool, ticket.id, scope))) return false
   }
   return true
 }
