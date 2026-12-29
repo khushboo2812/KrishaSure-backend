@@ -29,7 +29,8 @@ async function hiddenFromUser(user, ticket) {
 // is internal, so clients never see it (forViewer).
 const HELPERS_COLUMN = `COALESCE((SELECT array_agg(h.agentName ORDER BY h.agentName) FROM TicketHelpers h WHERE h.ticketId = t.id), ARRAY[]::text[]) AS helpers`
 function forViewer(user, row) {
-  return user.role === 'client' ? { ...row, helpers: [] } : row
+  // Clients don't see staffing, or the other addresses on the notify list.
+  return user.role === 'client' ? { ...row, helpers: [], notifyemails: null } : row
 }
 
 // A ticket may only be handed to a supplier whose categories include
@@ -58,7 +59,8 @@ router.get('/', authenticateToken, async (req, res) => {
        LEFT JOIN People p ON LOWER(p.email) = LOWER(t.clientEmail)
        WHERE t.companyId = $1
          AND ($2::text[] IS NULL OR t.category = ANY($2::text[]))
-         AND ($3::text IS NULL OR LOWER(t.clientEmail) = LOWER($3::text))
+         AND ($3::text IS NULL OR LOWER(t.clientEmail) = LOWER($3::text)
+              OR LOWER($3::text) = ANY(string_to_array(LOWER(COALESCE(t.notifyEmails, '')), ',')))
          AND ($4::text[] IS NULL OR t.assignedTo = ANY($4::text[])
               OR EXISTS (SELECT 1 FROM TicketHelpers hh WHERE hh.ticketId = t.id AND hh.agentName = ANY($4::text[])))
        ORDER BY t.createdAt DESC`,
