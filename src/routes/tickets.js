@@ -12,8 +12,9 @@ const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCatego
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
 const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
-const { parseSchedule, parseEndsAt, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
-const { resolveRepeat } = require('../utils/repeatOptions')
+const { parseSchedule, parseEndsAt, formatWhen, createNextOccurrence, nextOccurrence } = require('../utils/scheduledWork')
+const { resolveRepeat, intervalOf } = require('../utils/repeatOptions')
+const { validateJobInput, occurrenceAfter } = require('../utils/recurringJobs')
 const { parseNotifyEmails, notifyClients, toText, fromText } = require('../utils/clientNotice')
 const { getTicketBusinessHours } = require('../utils/pendingTickets')
 
@@ -663,6 +664,85 @@ router.post('/:id/notify-client', authenticateToken, requireNotClient, async (re
     await notifyClients(pool, { notifyEmails: ticket.notifyemails, ticketId: ticket.ticketid, title: ticket.title, whenText: formatWhen(ticket.scheduledfor, timeZone), companyId, clientOrgId: ticket.clientorgid || null, kind: 'planned' })
     await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, `Client notified: ${emails.join(', ')}`, name])
     res.json({ message: `Email sent to ${emails.length === 1 ? emails[0] : `${emails.length} addresses`}.`, notified: emails })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// When the next ticket in a repeat will be due, shown on the ticket before
+// it is resolved. Counted the same way as when it is resolved: from the
+// ticket's own date, in its time zone, never in the past. null if the repeat
+// has run past its end date.
+router.get('/:id/next-due', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    const interval = intervalOf(ticket)
+    if (!interval || !ticket.scheduledfor || ticket.status === 'Resolved') return res.json({ repeats: false, nextDue: null })
+    const timeZone = (await getTicketBusinessHours(ticket))?.timezone || 'UTC'
+    const when = nextOccurrence(ticket.scheduledfor, interval, timeZone)
+    const finished = !when || (ticket.recurrenceendsat && when > new Date(ticket.recurrenceendsat))
+    res.json({ repeats: true, nextDue: finished ? null : when, endsAt: ticket.recurrenceendsat || null })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Turns a repeating ticket into a recurring job (the Recurring Jobs tab):
+// the job takes over the repeat, raising each next ticket on its own, and
+// this ticket stays as the first one with its own repeat switched off so
+// nothing is created twice. Admins only, like the Recurring Jobs tab.
+router.post('/:id/make-recurring-job', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { companyId, name, email } = req.user
+    if (req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
+      return res.status(403).json({ error: 'Only admins can set up recurring jobs.' })
+    }
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    const interval = intervalOf(ticket)
+    if (!interval || !ticket.scheduledfor) return res.status(400).json({ error: 'Only a scheduled ticket with a repeat can become a recurring job.' })
+    if (ticket.status === 'Resolved') return res.status(400).json({ error: 'This ticket is resolved. Set the job up from the Recurring Jobs tab.' })
+
+    const timeZone = (await getTicketBusinessHours(ticket))?.timezone || 'UTC'
+    const job = { firstrunat: ticket.scheduledfor, repeatevery: interval.every, repeatunit: interval.unit }
+    const nextRunAt = occurrenceAfter(job, new Date(), timeZone)
+    if (ticket.recurrenceendsat && nextRunAt > new Date(ticket.recurrenceendsat)) {
+      return res.status(400).json({ error: 'The repeat\'s end date comes before the next one is due, so there is nothing left to repeat.' })
+    }
+    const valid = await validateJobInput(companyId, {
+      title: ticket.title, description: ticket.description, category: ticket.category, priority: ticket.priority,
+      clientOrgId: ticket.clientorgid || null, assignedTo: ticket.assignedto || null, helpers: await listHelpers(pool, ticket.id),
+      notifyClient: fromText(ticket.notifyemails)
+    })
+    if (valid.error) return res.status(valid.status || 400).json({ error: valid.error })
+    const x = valid.values
+
+    // Claim the repeat first (only one request can), so a double click can't make two jobs.
+    const claimed = await pool.query(
+      'UPDATE Tickets SET recurrence = NULL, recurrenceEvery = NULL, recurrenceUnit = NULL, recurrenceEndsAt = NULL, recurrenceSeriesId = NULL WHERE id = $1 AND companyId = $2 AND recurrence IS NOT NULL RETURNING id',
+      [ticket.id, companyId]
+    )
+    if (claimed.rows.length === 0) return res.status(409).json({ error: 'This ticket has already been made a recurring job.' })
+    let inserted
+    try {
+      inserted = await pool.query(
+        `INSERT INTO RecurringJobs (companyId, title, description, category, priority, clientEmail, clientOrgId, assignedTo, helpers, repeatName, repeatEvery, repeatUnit, firstRunAt, nextRunAt, leadDays, createdBy, endsAt, notifyEmails)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) RETURNING id`,
+        [companyId, x.title, x.description, x.category, x.priority, email, x.clientOrgId, x.assignedTo, x.helpers, ticket.recurrence, interval.every, interval.unit,
+         ticket.scheduledfor, nextRunAt, x.leadDays, name, ticket.recurrenceendsat || null, x.notifyEmails || null]
+      )
+    } catch (err) {
+      // Put the repeat back so nothing is lost.
+      await pool.query('UPDATE Tickets SET recurrence = $1, recurrenceEvery = $2, recurrenceUnit = $3, recurrenceEndsAt = $4, recurrenceSeriesId = $5 WHERE id = $6',
+        [ticket.recurrence, interval.every, interval.unit, ticket.recurrenceendsat || null, ticket.recurrenceseriesid || null, ticket.id])
+      throw err
+    }
+    const jobId = inserted.rows[0].id
+    await pool.query('UPDATE Tickets SET recurringJobId = $1 WHERE id = $2', [jobId, ticket.id])
+    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)',
+      [ticket.id, `Made a recurring job (${ticket.recurrence}); the next ticket will be raised for ${formatWhen(nextRunAt, timeZone)}`, name])
+    res.status(201).json({ message: 'Recurring job created.', jobId, nextRunAt })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
