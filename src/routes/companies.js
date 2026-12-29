@@ -11,6 +11,7 @@ const { checkAndTrackOverLimit, enforceExpiredGracePeriods } = require('../utils
 const { seedDefaultLevels } = require('../utils/agentLevels')
 const { seedDefaultRepeatOptions } = require('../utils/repeatOptions')
 const { runEscalations } = require('../utils/escalation')
+const { getCompanyMode } = require('../utils/companyMode')
 const { parsePlanLimits } = require('../utils/planLimits')
 const { nextTrialEnd } = require('../utils/trial')
 const { EMAIL_LOGO } = require('../utils/emailBranding')
@@ -24,6 +25,18 @@ function generateTempPassword() {
   }
   return password
 }
+
+// GET how the caller's own company uses the app, so the screens can drop
+// what an internal-only company never needs (see utils/companyMode.js).
+router.get('/mine', authenticateToken, async (req, res) => {
+  try {
+    const mode = await getCompanyMode(pool, req.user.companyId)
+    if (!mode) return res.status(404).json({ error: 'Company not found' })
+    res.json(mode)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
 
 // GET all companies. adminEmailVerified reflects the company's
 // superadmin's own verification status (so the frontend can hide
@@ -309,6 +322,22 @@ router.put('/:id/active', authenticateToken, requirePlatformOwner, async (req, r
     }
 
     res.json({ message: `${company.name} ${isActive ? 'reactivated' : 'disabled'} successfully!!`, isActive: company.isactive })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// PUT switch a company between internal helpdesk and MSP. Platform owner
+// only: it decides which screens the company's admins see.
+router.put('/:id/type', authenticateToken, requirePlatformOwner, async (req, res) => {
+  try {
+    const { companyType } = req.body
+    if (companyType !== 'internal' && companyType !== 'msp') {
+      return res.status(400).json({ error: "Company type must be 'internal' or 'msp'" })
+    }
+    const result = await pool.query('UPDATE Companies SET companyType = $1 WHERE id = $2 RETURNING id, name, companyType', [companyType, req.params.id])
+    if (!result.rows[0]) return res.status(404).json({ error: 'Company not found' })
+    res.json({ message: `${result.rows[0].name} is now ${companyType === 'msp' ? 'an MSP' : 'an internal helpdesk'}.`, companyType: result.rows[0].companytype })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
