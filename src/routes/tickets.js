@@ -12,7 +12,8 @@ const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCatego
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
 const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
-const { parseSchedule, formatWhen, createNextOccurrence, RECURRENCES } = require('../utils/scheduledWork')
+const { parseSchedule, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
+const { resolveRepeat } = require('../utils/repeatOptions')
 const { getTicketBusinessHours } = require('../utils/pendingTickets')
 
 // A supplier only reaches tickets in their own categories and a client
@@ -136,13 +137,19 @@ router.post('/', authenticateToken, async (req, res) => {
     // Planned work: an optional start time (the SLA clock starts then) and
     // an optional repeat. Staff only — it's work the team plans, not
     // something a client sets.
-    let schedule = { scheduledFor: null, recurrence: null }
-    if (req.body.scheduledFor || req.body.recurrence) {
+    let schedule = { scheduledFor: null }
+    let repeat = null
+    if (req.body.scheduledFor || req.body.recurrence || req.body.repeatOptionId) {
       if (req.user.role !== 'agent' && req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
         return res.status(403).json({ error: 'Only agents and admins can schedule work.' })
       }
       schedule = parseSchedule(req.body)
       if (schedule.error) return res.status(400).json({ error: schedule.error })
+      if (schedule.wantsRepeat) {
+        const picked = await resolveRepeat(pool, companyId, req.body, null)
+        if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
+        repeat = picked.repeat
+      }
     }
 
     const ticketId = await generateTicketId(pool)
@@ -154,11 +161,11 @@ const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 // whoever picks up the ticket isn't starting from zero. Stored as-is;
 // an empty/absent conversation is just null, nothing to validate.
 const insertResult = await pool.query(
-  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id',
-  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, schedule.recurrence]
+  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id',
+  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null]
 )
 const newTicketDbId = insertResult.rows[0].id
-if (schedule.recurrence) {
+if (repeat) {
   // The first ticket names the series; each next one carries it on.
   await pool.query('UPDATE Tickets SET recurrenceSeriesId = id WHERE id = $1', [newTicketDbId])
 }
@@ -568,17 +575,23 @@ router.put('/:id/schedule', authenticateToken, requireNotClient, async (req, res
     }
     const schedule = parseSchedule(req.body)
     if (schedule.error) return res.status(400).json({ error: schedule.error })
+    let repeat = null
+    if (schedule.wantsRepeat) {
+      const picked = await resolveRepeat(pool, companyId, req.body, ticket)
+      if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
+      repeat = picked.repeat
+    }
 
     await pool.query(
-      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceSeriesId = $3, scheduledReminderSentAt = NULL WHERE id = $4 AND companyId = $5',
-      [schedule.scheduledFor, schedule.recurrence, schedule.recurrence ? (ticket.recurrenceseriesid || ticket.id) : null, ticket.id, companyId]
+      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceEvery = $3, recurrenceUnit = $4, recurrenceSeriesId = $5, scheduledReminderSentAt = NULL WHERE id = $6 AND companyId = $7',
+      [schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeat ? (ticket.recurrenceseriesid || ticket.id) : null, ticket.id, companyId]
     )
     const timeZone = schedule.scheduledFor ? ((await getTicketBusinessHours(ticket))?.timezone || 'UTC') : null
     const action = schedule.scheduledFor
-      ? `Scheduled for ${formatWhen(schedule.scheduledFor, timeZone)}${schedule.recurrence ? `, repeats ${schedule.recurrence}` : ''}`
+      ? `Scheduled for ${formatWhen(schedule.scheduledFor, timeZone)}${repeat ? `, repeats: ${repeat.name}` : ''}`
       : 'Schedule removed'
     await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, action, name])
-    res.json({ message: action, scheduledFor: schedule.scheduledFor, recurrence: schedule.recurrence })
+    res.json({ message: action, scheduledFor: schedule.scheduledFor, recurrence: repeat ? repeat.name : null })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
