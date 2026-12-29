@@ -106,7 +106,8 @@ router.post('/', authenticateToken, async (req, res) => {
       : []
     let helperAgents = []
     if (helperNames.length > 0) {
-      if (req.user.role !== 'agent' && req.user.role !== 'superadmin') {
+      // The platform owner acts as an admin when viewing a company (View My Company).
+      if (req.user.role !== 'agent' && req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
         return res.status(403).json({ error: 'Only agents and admins can add helpers when raising a ticket.' })
       }
       if (!assignedTo) {
