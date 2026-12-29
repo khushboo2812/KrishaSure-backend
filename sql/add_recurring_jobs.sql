@@ -39,3 +39,8 @@ ALTER TABLE Tickets ADD COLUMN IF NOT EXISTS recurringJobId INTEGER;
 -- Moving the end date later lets the job or repeat carry on.
 ALTER TABLE RecurringJobs ADD COLUMN IF NOT EXISTS endsAt TIMESTAMPTZ;
 ALTER TABLE Tickets ADD COLUMN IF NOT EXISTS recurrenceEndsAt TIMESTAMPTZ;
+
+-- "Notify client": email addresses (comma-separated) told when a scheduled
+-- ticket is raised and shortly before it starts. Not the ticket's requester.
+ALTER TABLE RecurringJobs ADD COLUMN IF NOT EXISTS notifyEmails TEXT;
+ALTER TABLE Tickets ADD COLUMN IF NOT EXISTS notifyEmails TEXT;

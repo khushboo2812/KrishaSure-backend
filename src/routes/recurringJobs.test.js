@@ -22,8 +22,8 @@ const fakePool = {
     if (/FROM Companies WHERE id/i.test(q)) return { rows: [{ timezone: 'UTC' }] }
     if (/^SELECT \* FROM RecurringJobs WHERE id/i.test(q)) return { rows: jobs.filter(j => String(j.id) === String(params[0]) && j.companyid === params[1]) }
     if (/^SELECT j\.\* FROM RecurringJobs j/i.test(q) || /^SELECT j\.\*, o\.name/i.test(q)) return { rows: jobs.filter(j => j.companyid === params[0]) }
-    if (/^INSERT INTO RecurringJobs/i.test(q)) { inserted.push(params); return { rows: [stored({ id: 50, title: params[1], repeatname: params[9], repeatevery: params[10], repeatunit: params[11], firstrunat: params[12], nextrunat: params[12], leaddays: params[13], endsat: params[15] })] } }
-    if (/^UPDATE RecurringJobs SET title/i.test(q)) { const j = jobs.find(x => x.id === params[14]); Object.assign(j, { title: params[0], repeatname: params[8], repeatevery: params[9], repeatunit: params[10], firstrunat: params[11], nextrunat: params[12], endsat: params[13] }); return { rows: [j] } }
+    if (/^INSERT INTO RecurringJobs/i.test(q)) { inserted.push(params); return { rows: [stored({ id: 50, title: params[1], repeatname: params[9], repeatevery: params[10], repeatunit: params[11], firstrunat: params[12], nextrunat: params[12], leaddays: params[13], endsat: params[15], notifyemails: params[16] })] } }
+    if (/^UPDATE RecurringJobs SET title/i.test(q)) { const j = jobs.find(x => x.id === params[15]); Object.assign(j, { title: params[0], repeatname: params[8], repeatevery: params[9], repeatunit: params[10], firstrunat: params[11], nextrunat: params[12], endsat: params[13], notifyemails: params[14] }); return { rows: [j] } }
     if (/^UPDATE RecurringJobs SET isActive = false/i.test(q)) { const j = jobs.find(x => x.id === params[0]); j.isactive = false; return { rows: [j] } }
     if (/^UPDATE RecurringJobs SET isActive = true/i.test(q)) { const j = jobs.find(x => x.id === params[1]); Object.assign(j, { isactive: true, nextrunat: params[0] }); return { rows: [j] } }
     if (/^DELETE FROM RecurringJobs/i.test(q)) { const before = jobs.length; jobs = jobs.filter(j => !(String(j.id) === String(params[0]) && j.companyid === params[1])); return { rowCount: before - jobs.length } }
@@ -149,4 +149,25 @@ test('end date: saved, validated, kept when not sent, changed or removed; the li
   jobs[0].nextrunat = inDays(-1); jobs[0].endsat = inDays(-2)
   const ended = (await call('get', '/')).body[0]
   assert.equal(ended.ended, true)
+})
+
+test('notify client: saved as a clean list, validated, kept when not sent, changed or cleared', async () => {
+  reset()
+  const made = await call('post', '/', { body: good({ notifyClient: 'Ops@Globex.com; ops@globex.com, it@globex.com' }) })
+  assert.equal(made.status, 201)
+  assert.equal(inserted[0][16], 'ops@globex.com,it@globex.com') // lower-cased, no duplicates
+  assert.deepEqual(made.body.notifyClient, ['ops@globex.com', 'it@globex.com'])
+  const none = await call('post', '/', { body: good() })
+  assert.equal(inserted[1][16], null); assert.deepEqual(none.body.notifyClient, [])
+  const bad = await call('post', '/', { body: good({ notifyClient: 'not-an-email' }) })
+  assert.equal(bad.status, 400); assert.match(bad.body.error, /doesn't look like an email/)
+  const many = await call('post', '/', { body: good({ notifyClient: ['a@x.com', 'b@x.com', 'c@x.com', 'd@x.com', 'e@x.com', 'f@x.com'] }) })
+  assert.equal(many.status, 400); assert.match(many.body.error, /up to 5/)
+  assert.equal(inserted.length, 2)
+
+  jobs[0].notifyemails = 'ops@globex.com'
+  const same = { firstRunAt: jobs[0].nextrunat.toISOString(), repeatOptionId: undefined }
+  assert.equal((await call('put', '/:id', { params: { id: '1' }, body: good(same) })).body.notifyClient[0], 'ops@globex.com') // not mentioned: kept
+  assert.deepEqual((await call('put', '/:id', { params: { id: '1' }, body: good({ ...same, notifyClient: 'new@globex.com' }) })).body.notifyClient, ['new@globex.com'])
+  assert.deepEqual((await call('put', '/:id', { params: { id: '1' }, body: good({ ...same, notifyClient: '' }) })).body.notifyClient, [])
 })

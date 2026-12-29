@@ -14,6 +14,7 @@ const { getAssigneeSupplierCategories, supplierCanSeeCategory } = require('./sup
 const { nextOccurrence, formatWhen } = require('./scheduledWork')
 const { EMAIL_LOGO } = require('./emailBranding')
 const { escapeHtml } = require('./commentNotifications')
+const { parseNotifyEmails, notifyClients, toText } = require('./clientNotice')
 
 const MAX_TITLE = 200
 const MAX_LEAD_DAYS = 30
@@ -83,12 +84,20 @@ async function validateJobInput(companyId, body) {
     }
   }
 
+  // Not sending notifyClient leaves it as it is (undefined); sending an empty one clears it.
+  let notifyEmails
+  if (body.notifyClient !== undefined) {
+    const parsed = parseNotifyEmails(body.notifyClient)
+    if (parsed.error) return { error: parsed.error, status: 400 }
+    notifyEmails = toText(parsed.emails)
+  }
+
   let leadDays = DEFAULT_LEAD_DAYS
   if (body.leadDays !== undefined && body.leadDays !== null && body.leadDays !== '') {
     leadDays = Number(body.leadDays)
     if (!Number.isInteger(leadDays) || leadDays < 0 || leadDays > MAX_LEAD_DAYS) return { error: `Raise the ticket 0 to ${MAX_LEAD_DAYS} days ahead.`, status: 400 }
   }
-  return { values: { title, description, category: body.category, priority: body.priority, clientOrgId, assignedTo, helpers: helperNames, leadDays } }
+  return { values: { title, description, category: body.category, priority: body.priority, clientOrgId, assignedTo, helpers: helperNames, leadDays, notifyEmails } }
 }
 
 // Raises the ticket for one occurrence of a job.
@@ -99,10 +108,10 @@ async function raiseTicketForJob(job, when) {
   const assignedTo = ownerRow ? job.assignedto : null
   const ticketId = await generateTicketId(pool)
   const inserted = await pool.query(
-    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurringJobId)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurringJobId, notifyEmails)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
     [ticketId, job.title, job.description, job.category, job.priority, assignedTo, job.clientemail, job.companyid, job.clientorgid || null,
-     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, job.id]
+     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, job.id, job.notifyemails || null]
   )
   const id = inserted.rows[0].id
 
@@ -117,8 +126,10 @@ async function raiseTicketForJob(job, when) {
   }
   await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [id, `Raised automatically by the recurring job "${job.title}"`, 'KrishaSure'])
 
+  const tz = await timeZoneFor(job.companyid, job.clientorgid)
+  await notifyClients(pool, { notifyEmails: job.notifyemails, ticketId, title: job.title, whenText: formatWhen(when, tz), companyId: job.companyid, clientOrgId: job.clientorgid, kind: 'planned' })
+
   if (ownerRow && ownerRow.email) {
-    const tz = await timeZoneFor(job.companyid, job.clientorgid)
     const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId: job.companyid, clientOrgId: job.clientorgid })
     sendEmail(
       ownerRow.email,

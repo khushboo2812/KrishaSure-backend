@@ -161,3 +161,17 @@ test('parseEndsAt: optional, must be a date after the first one, within ten year
   assert.match(parseEndsAt('2026-06-10T09:00:00Z', '2026-06-10T09:00:00Z', now).error, /after the first one/)
   assert.match(parseEndsAt('2040-01-01T00:00:00Z', '2026-06-10T09:00:00Z', now).error, /within the next 10 years/)
 })
+
+test('notify client: carried to the next occurrence and told; told again with the 24-hour reminder', async () => {
+  reset(); db.agents = [{ name: 'Ann', email: 'ann@x.com' }]; db.helperEmails = []
+  await createNextOccurrence({ ...base(), notifyemails: 'ops@globex.com' }, NOW)
+  assert.equal(db.tickets[0][16], 'ops@globex.com')
+  assert.deepEqual(emails.map(e => e.to).sort(), ['ann@x.com', 'ops@globex.com'])
+  assert.match(emails.find(e => e.to === 'ops@globex.com').subject, /Planned work scheduled/)
+  reset(); db.agents = []; db.helperEmails = []; db.tz = 'Africa/Nairobi'
+  db.reminderRows = [{ ...base(), assignedto: null, scheduledfor: '2026-06-02T06:00:00Z', notifyemails: 'ops@globex.com,it@globex.com' }]
+  await runScheduledReminders()
+  // The client is told even when there is no owner or helper to remind.
+  assert.deepEqual(emails.map(e => e.to).sort(), ['it@globex.com', 'ops@globex.com'])
+  assert.match(emails[0].subject, /Reminder: planned work starts .*09:00/)
+})

@@ -27,6 +27,7 @@ const toJson = (r, upcoming = []) => ({
   ended: !!(r.endsat && new Date(r.nextrunat) > new Date(r.endsat)),
   upcoming,
   leadDays: r.leaddays,
+  notifyClient: r.notifyemails ? r.notifyemails.split(',') : [],
   isActive: r.isactive,
   lastRaisedAt: r.lastraisedat
 })
@@ -69,9 +70,9 @@ router.post('/', async (req, res) => {
 
     const x = v.values
     const inserted = await pool.query(
-      `INSERT INTO RecurringJobs (companyId, title, description, category, priority, clientEmail, clientOrgId, assignedTo, helpers, repeatName, repeatEvery, repeatUnit, firstRunAt, nextRunAt, leadDays, createdBy, endsAt)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14, $15, $16) RETURNING *`,
-      [companyId, x.title, x.description, x.category, x.priority, email, x.clientOrgId, x.assignedTo, x.helpers, picked.repeat.name, picked.repeat.every, picked.repeat.unit, schedule.scheduledFor, x.leadDays, name, end.endsAt]
+      `INSERT INTO RecurringJobs (companyId, title, description, category, priority, clientEmail, clientOrgId, assignedTo, helpers, repeatName, repeatEvery, repeatUnit, firstRunAt, nextRunAt, leadDays, createdBy, endsAt, notifyEmails)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14, $15, $16, $17) RETURNING *`,
+      [companyId, x.title, x.description, x.category, x.priority, email, x.clientOrgId, x.assignedTo, x.helpers, picked.repeat.name, picked.repeat.every, picked.repeat.unit, schedule.scheduledFor, x.leadDays, name, end.endsAt, x.notifyEmails || null]
     )
     res.status(201).json(toJson(inserted.rows[0]))
   } catch (err) {
@@ -126,9 +127,9 @@ router.put('/:id', async (req, res) => {
     const x = v.values
     const updated = await pool.query(
       `UPDATE RecurringJobs SET title = $1, description = $2, category = $3, priority = $4, clientOrgId = $5, assignedTo = $6, helpers = $7, leadDays = $8,
-         repeatName = $9, repeatEvery = $10, repeatUnit = $11, firstRunAt = $12, nextRunAt = $13, endsAt = $14
-       WHERE id = $15 AND companyId = $16 RETURNING *`,
-      [x.title, x.description, x.category, x.priority, x.clientOrgId, x.assignedTo, x.helpers, x.leadDays, repeat.name, repeat.every, repeat.unit, firstRunAt, nextRunAt, end.endsAt, job.id, companyId]
+         repeatName = $9, repeatEvery = $10, repeatUnit = $11, firstRunAt = $12, nextRunAt = $13, endsAt = $14, notifyEmails = $15
+       WHERE id = $16 AND companyId = $17 RETURNING *`,
+      [x.title, x.description, x.category, x.priority, x.clientOrgId, x.assignedTo, x.helpers, x.leadDays, repeat.name, repeat.every, repeat.unit, firstRunAt, nextRunAt, end.endsAt, x.notifyEmails === undefined ? job.notifyemails : x.notifyEmails, job.id, companyId]
     )
     res.json(toJson(updated.rows[0]))
   } catch (err) {

@@ -47,7 +47,8 @@ test('raises the ticket for the due time, moves the job on, and tells the owner'
   assert.equal(p[0], 'KS-300'); assert.equal(p[5], 'Ann'); assert.equal(p[9], 'Open/Assigned')
   assert.equal(p[10].toISOString(), '2026-06-03T09:00:00.000Z') // the ticket is scheduled for the due time
   assert.equal(p[11], 4) // and remembers which job raised it
-  assert.equal(p.length, 12) // no repeat of its own: the job repeats, not the ticket
+  assert.equal(p.length, 13) // no repeat of its own: the job repeats, not the ticket
+  assert.equal(p[12], null) // and nobody to notify unless the job names someone
   assert.equal(db.updates[0].next.toISOString(), '2026-07-03T09:00:00.000Z')
   assert.deepEqual(db.helpers, ['Tom'])
   assert.match(db.history[0], /Raised automatically by the recurring job "Monthly server check"/)
@@ -94,4 +95,14 @@ test('a job already past its end date raises nothing', async () => {
   assert.equal(db.tickets.length, 0); assert.equal(db.updates.length, 0)
   reset(); db.jobs = [job({ endsat: new Date('2026-06-03T09:00:00Z') })] // the end date is the last one
   assert.equal((await runRecurringJobs(NOW)).length, 1)
+})
+
+test('notify client: each address gets its own email, the owner and helpers are told as usual', async () => {
+  reset(); db.jobs = [job({ notifyemails: 'ops@globex.com,it@globex.com' })]
+  await runRecurringJobs(NOW)
+  assert.equal(db.tickets[0][12], 'ops@globex.com,it@globex.com') // kept on the ticket for the reminder
+  assert.deepEqual(emails.map(e => e.to).sort(), ['ann@x.com', 'it@globex.com', 'ops@globex.com'])
+  const client = emails.find(e => e.to === 'ops@globex.com')
+  assert.match(client.subject, /Planned work scheduled - Monthly server check/)
+  assert.equal(client.cc, null) // clients never see each other's addresses, or the team's
 })

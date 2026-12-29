@@ -14,6 +14,7 @@ const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
 const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
 const { parseSchedule, parseEndsAt, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
 const { resolveRepeat } = require('../utils/repeatOptions')
+const { parseNotifyEmails, notifyClients, toText } = require('../utils/clientNotice')
 const { getTicketBusinessHours } = require('../utils/pendingTickets')
 
 // A supplier only reaches tickets in their own categories and a client
@@ -140,7 +141,8 @@ router.post('/', authenticateToken, async (req, res) => {
     let schedule = { scheduledFor: null }
     let repeat = null
     let repeatEndsAt = null
-    if (req.body.scheduledFor || req.body.recurrence || req.body.repeatOptionId) {
+    let notify = []
+    if (req.body.scheduledFor || req.body.recurrence || req.body.repeatOptionId || req.body.notifyClient) {
       if (req.user.role !== 'agent' && req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
         return res.status(403).json({ error: 'Only agents and admins can schedule work.' })
       }
@@ -156,6 +158,10 @@ router.post('/', authenticateToken, async (req, res) => {
       } else if (req.body.repeatEndsAt) {
         return res.status(400).json({ error: 'Choose a repeat before setting an end date.' })
       }
+      const parsedNotify = parseNotifyEmails(req.body.notifyClient)
+      if (parsedNotify.error) return res.status(400).json({ error: parsedNotify.error })
+      if (parsedNotify.emails.length > 0 && !schedule.scheduledFor) return res.status(400).json({ error: 'Pick a scheduled time before choosing who to notify.' })
+      notify = parsedNotify.emails
     }
 
     const ticketId = await generateTicketId(pool)
@@ -167,8 +173,8 @@ const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 // whoever picks up the ticket isn't starting from zero. Stored as-is;
 // an empty/absent conversation is just null, nothing to validate.
 const insertResult = await pool.query(
-  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit, recurrenceEndsAt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id',
-  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeatEndsAt]
+  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit, recurrenceEndsAt, notifyEmails) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id',
+  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeatEndsAt, toText(notify)]
 )
 const newTicketDbId = insertResult.rows[0].id
 if (repeat) {
@@ -218,6 +224,10 @@ const agentEmail = agentResult.rows[0]?.email
       adminEmails,
       replyFromAddress
     )
+
+    if (notify.length > 0) {
+      await notifyClients(pool, { notifyEmails: toText(notify), ticketId, title, whenText: formatWhen(schedule.scheduledFor, scheduleTimeZone), companyId, clientOrgId: clientOrgId || null, kind: 'planned' })
+    }
 
     if (agentEmail) {
       const hadAiConversation = aiConversation && aiConversation.length > 0

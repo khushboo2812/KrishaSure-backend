@@ -9,6 +9,7 @@ const { generateTicketId } = require('./ticketId')
 const { getZonedParts, zonedTimeToUtc } = require('./businessHours')
 const { EMAIL_LOGO } = require('./emailBranding')
 const { escapeHtml } = require('./commentNotifications')
+const { notifyClients } = require('./clientNotice')
 
 const { intervalOf } = require('./repeatOptions')
 const MAX_YEARS_AHEAD = 2
@@ -142,10 +143,10 @@ async function createNextOccurrence(ticket, now = new Date()) {
   const assignedTo = ownerStillHere ? ticket.assignedto : null
   const newTicketId = await generateTicketId(pool)
   const inserted = await pool.query(
-    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurrence, recurrenceSeriesId, recurrenceEvery, recurrenceUnit, recurrenceEndsAt)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id`,
+    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurrence, recurrenceSeriesId, recurrenceEvery, recurrenceUnit, recurrenceEndsAt, notifyEmails)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id`,
     [newTicketId, ticket.title, ticket.description, ticket.category, ticket.priority, assignedTo, ticket.clientemail, ticket.companyid, ticket.clientorgid || null,
-     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, ticket.recurrence, seriesId, interval.every, interval.unit, ticket.recurrenceendsat || null]
+     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, ticket.recurrence, seriesId, interval.every, interval.unit, ticket.recurrenceendsat || null, ticket.notifyemails || null]
   )
   const newId = inserted.rows[0].id
   await pool.query(
@@ -160,6 +161,7 @@ async function createNextOccurrence(ticket, now = new Date()) {
     [newId, `Created automatically as the next occurrence of ${ticket.ticketid} (${ticket.recurrence})`, 'KrishaSure'])
 
   const next = { id: newId, ticketId: newTicketId, scheduledFor: when }
+  await notifyClients(pool, { notifyEmails: ticket.notifyemails, ticketId: newTicketId, title: ticket.title, whenText: formatWhen(when, timeZone), companyId: ticket.companyid, clientOrgId: ticket.clientorgid, kind: 'planned' })
   const { owner, helpers } = await ownerAndHelperEmails({ ...ticket, id: newId, assignedto: assignedTo })
   if (owner) {
     const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId: ticket.companyid, clientOrgId: ticket.clientorgid })
@@ -195,8 +197,9 @@ async function runScheduledReminders() {
   for (const ticket of due.rows) {
     try {
       const { owner, helpers } = await ownerAndHelperEmails(ticket)
-      if (!owner && helpers.length === 0) continue
       const timeZone = await ticketTimeZone(ticket)
+      await notifyClients(pool, { notifyEmails: ticket.notifyemails, ticketId: ticket.ticketid, title: ticket.title, whenText: formatWhen(ticket.scheduledfor, timeZone), companyId: ticket.companyid, clientOrgId: ticket.clientorgid, kind: 'reminder' })
+      if (!owner && helpers.length === 0) continue
       const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId: ticket.companyid, clientOrgId: ticket.clientorgid })
       const to = owner || helpers[0]
       const cc = owner ? helpers.join(',') || null : helpers.slice(1).join(',') || null
