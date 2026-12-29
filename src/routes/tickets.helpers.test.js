@@ -14,13 +14,14 @@ const agents = [
   { name: 'Sup', email: 'sup@x.com', manageremail: null, skills: 'Network' }
 ]
 const roles = { 'sup@x.com': 'supplier' }
-let ticket, helpers, hours, history, emails, created, seriesUpdates, scheduleUpdates
+let ticket, helpers, hours, history, emails, subjects, created, seriesUpdates, scheduleUpdates
 function reset() {
   ticket = { id: 7, ticketid: 'KS-007', title: 'Server room', category: 'General', assignedto: 'Ann', status: 'Open/Assigned', clientemail: 'c@x.com', clientorgid: null, companyid: 5 }
   helpers = []
   hours = []
   history = []
   emails = []
+  subjects = []
   created = []
   seriesUpdates = []
   scheduleUpdates = []
@@ -60,7 +61,7 @@ const fakePool = {
 }
 const set = (rel, exports) => { const p = require.resolve(path.join(__dirname, rel)); require.cache[p] = { id: p, filename: p, loaded: true, exports } }
 set('../config/db', { pool: fakePool, connectDB: async () => {} })
-set('../config/email', { sendEmail: (...a) => { emails.push(a[0]) } })
+set('../config/email', { sendEmail: (...a) => { emails.push(a[0]); subjects.push(a[1]) } })
 set('../utils/ticketId', { generateTicketId: async () => 'KS-100' })
 set('../utils/supportEmail', { getTicketReplyFromAddress: async () => null })
 const router = require('./tickets')
@@ -345,4 +346,52 @@ test('notify client on a scheduled ticket: saved, emailed, and only for staff wi
   assert.equal(created.length, 1)
   await call('post', '/', U('Meera'), { body: newTicket() })
   assert.equal(created[1][16], null)
+})
+
+test('notify client on an existing ticket: add, change, clear; new addresses told now, others if the time moves', async () => {
+  reset()
+  const when = inDays(20)
+  // Adding addresses to a ticket that had none: they're told straight away.
+  const added = await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, notifyClient: 'Ops@Globex.com, it@globex.com' } })
+  assert.equal(added.status, 200); assert.deepEqual(added.body.notifyClient, ['ops@globex.com', 'it@globex.com'])
+  assert.equal(scheduleUpdates[0][6], 'ops@globex.com,it@globex.com')
+  assert.deepEqual(emails, ['ops@globex.com', 'it@globex.com'])
+  assert.match(subjects[0], /Planned work scheduled/)
+  assert.match(history[history.length - 1], /Client notified: ops@globex.com, it@globex.com/)
+
+  // Same list, same time: nobody is emailed again. Not mentioning the list keeps it.
+  ticket.scheduledfor = when; ticket.notifyemails = 'ops@globex.com,it@globex.com'
+  emails.length = 0; subjects.length = 0
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when } })
+  assert.equal(scheduleUpdates[1][6], 'ops@globex.com,it@globex.com'); assert.equal(emails.length, 0)
+
+  // The time moves: everyone already on the list hears about it; a new address hears it as new.
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: inDays(25), notifyClient: 'ops@globex.com,new@globex.com' } })
+  assert.deepEqual(emails.sort(), ['new@globex.com', 'ops@globex.com'])
+  assert.match(subjects[emails.indexOf('ops@globex.com')], /rescheduled/); assert.match(subjects[emails.indexOf('new@globex.com')], /Planned work scheduled/)
+  assert.equal(scheduleUpdates[2][6], 'ops@globex.com,new@globex.com') // it@ was removed, and isn't emailed
+
+  // Clearing the list, and removing the schedule clears it too.
+  emails.length = 0
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, notifyClient: '' } })
+  assert.equal(scheduleUpdates[3][6], null); assert.equal(emails.length, 0)
+  await call('put', '/:id/schedule', U('Ann'), { body: {} })
+  assert.equal(scheduleUpdates[4][6], null)
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, notifyClient: 'nope' } })).status, 400)
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { notifyClient: 'ops@globex.com' } })).status, 400) // no date
+})
+
+test('email the client now: to everyone listed, only by those who manage the schedule, only on open scheduled tickets', async () => {
+  reset()
+  ticket.scheduledfor = inDays(5); ticket.notifyemails = 'ops@globex.com,it@globex.com'
+  const ok = await call('post', '/:id/notify-client', U('Ann'))
+  assert.equal(ok.status, 200); assert.deepEqual(ok.body.notified, ['ops@globex.com', 'it@globex.com'])
+  assert.deepEqual(emails, ['ops@globex.com', 'it@globex.com'])
+  assert.match(history[history.length - 1], /Client notified: ops@globex.com, it@globex.com/)
+  helpers = ['Tom']
+  assert.equal((await call('post', '/:id/notify-client', U('Tom'))).status, 403)
+  ticket.notifyemails = null
+  const none = await call('post', '/:id/notify-client', U('Ann')); assert.equal(none.status, 400); assert.match(none.body.error, /client email address/)
+  ticket.notifyemails = 'ops@globex.com'; ticket.status = 'Resolved'
+  assert.equal((await call('post', '/:id/notify-client', U('Ann'))).status, 400)
 })

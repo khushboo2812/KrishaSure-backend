@@ -28,18 +28,20 @@ function parseNotifyEmails(raw) {
 const toText = emails => (emails && emails.length > 0 ? emails.join(',') : null)
 const fromText = text => (text ? String(text).split(',').map(e => e.trim()).filter(Boolean) : [])
 
-// kind: 'planned' (just raised) or 'reminder' (starts within 24 hours).
+// kind: 'planned' (just raised), 'rescheduled' (the time changed) or
+// 'reminder' (starts within 24 hours).
 async function notifyClients(pool, { notifyEmails, ticketId, title, whenText, companyId, clientOrgId, kind }) {
   const emails = fromText(notifyEmails)
   if (emails.length === 0) return
   const replyFromAddress = await getTicketReplyFromAddress(pool, { companyId, clientOrgId })
   const reminder = kind === 'reminder'
-  const heading = reminder ? 'Planned work starts soon' : 'Planned work has been scheduled'
-  const intro = reminder ? 'This planned work is due to start within the next 24 hours.' : 'Work has been planned for you.'
+  const rescheduled = kind === 'rescheduled'
+  const heading = reminder ? 'Planned work starts soon' : rescheduled ? 'Planned work has been rescheduled' : 'Planned work has been scheduled'
+  const intro = reminder ? 'This planned work is due to start within the next 24 hours.' : rescheduled ? 'The time for this planned work has changed.' : 'Work has been planned for you.'
   for (const to of emails) {
     sendEmail(
       to,
-      reminder ? `Reminder: planned work starts ${whenText}` : `Planned work scheduled - ${title}`,
+      reminder ? `Reminder: planned work starts ${whenText}` : rescheduled ? `Planned work rescheduled - ${title}` : `Planned work scheduled - ${title}`,
       `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
           ${EMAIL_LOGO}
