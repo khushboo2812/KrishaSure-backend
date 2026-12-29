@@ -12,7 +12,7 @@ const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCatego
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
 const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
-const { parseSchedule, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
+const { parseSchedule, parseEndsAt, formatWhen, createNextOccurrence } = require('../utils/scheduledWork')
 const { resolveRepeat } = require('../utils/repeatOptions')
 const { getTicketBusinessHours } = require('../utils/pendingTickets')
 
@@ -139,6 +139,7 @@ router.post('/', authenticateToken, async (req, res) => {
     // something a client sets.
     let schedule = { scheduledFor: null }
     let repeat = null
+    let repeatEndsAt = null
     if (req.body.scheduledFor || req.body.recurrence || req.body.repeatOptionId) {
       if (req.user.role !== 'agent' && req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
         return res.status(403).json({ error: 'Only agents and admins can schedule work.' })
@@ -149,6 +150,11 @@ router.post('/', authenticateToken, async (req, res) => {
         const picked = await resolveRepeat(pool, companyId, req.body, null)
         if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
         repeat = picked.repeat
+        const end = parseEndsAt(req.body.repeatEndsAt, schedule.scheduledFor)
+        if (end.error) return res.status(400).json({ error: end.error })
+        repeatEndsAt = end.endsAt
+      } else if (req.body.repeatEndsAt) {
+        return res.status(400).json({ error: 'Choose a repeat before setting an end date.' })
       }
     }
 
@@ -161,8 +167,8 @@ const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 // whoever picks up the ticket isn't starting from zero. Stored as-is;
 // an empty/absent conversation is just null, nothing to validate.
 const insertResult = await pool.query(
-  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id',
-  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null]
+  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence, recurrenceEvery, recurrenceUnit, recurrenceEndsAt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id',
+  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeatEndsAt]
 )
 const newTicketDbId = insertResult.rows[0].id
 if (repeat) {
@@ -576,15 +582,22 @@ router.put('/:id/schedule', authenticateToken, requireNotClient, async (req, res
     const schedule = parseSchedule(req.body)
     if (schedule.error) return res.status(400).json({ error: schedule.error })
     let repeat = null
+    let repeatEndsAt = null
     if (schedule.wantsRepeat) {
       const picked = await resolveRepeat(pool, companyId, req.body, ticket)
       if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
       repeat = picked.repeat
+      // Not sending repeatEndsAt leaves the current end date as it is; sending null or '' removes it.
+      const end = parseEndsAt(req.body.repeatEndsAt === undefined ? ticket.recurrenceendsat : req.body.repeatEndsAt, schedule.scheduledFor)
+      if (end.error) return res.status(400).json({ error: end.error })
+      repeatEndsAt = end.endsAt
+    } else if (req.body.repeatEndsAt) {
+      return res.status(400).json({ error: 'Choose a repeat before setting an end date.' })
     }
 
     await pool.query(
-      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceEvery = $3, recurrenceUnit = $4, recurrenceSeriesId = $5, scheduledReminderSentAt = NULL WHERE id = $6 AND companyId = $7',
-      [schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeat ? (ticket.recurrenceseriesid || ticket.id) : null, ticket.id, companyId]
+      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceEvery = $3, recurrenceUnit = $4, recurrenceSeriesId = $5, recurrenceEndsAt = $6, scheduledReminderSentAt = NULL WHERE id = $7 AND companyId = $8',
+      [schedule.scheduledFor, repeat ? repeat.name : null, repeat ? repeat.every : null, repeat ? repeat.unit : null, repeat ? (ticket.recurrenceseriesid || ticket.id) : null, repeatEndsAt, ticket.id, companyId]
     )
     const timeZone = schedule.scheduledFor ? ((await getTicketBusinessHours(ticket))?.timezone || 'UTC') : null
     const action = schedule.scheduledFor

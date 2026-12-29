@@ -31,7 +31,7 @@ set('../config/db', { pool: fakePool, connectDB: async () => {} })
 set('../config/email', { sendEmail: (...a) => { emails.push({ to: a[0], subject: a[1], cc: a[3] }) } })
 set('./ticketId', { generateTicketId: async () => 'KS-200' })
 set('./supportEmail', { getTicketReplyFromAddress: async () => null })
-const { parseSchedule, nextOccurrence, createNextOccurrence, runScheduledReminders } = require('./scheduledWork')
+const { parseSchedule, parseEndsAt, nextOccurrence, createNextOccurrence, runScheduledReminders } = require('./scheduledWork')
 const { roundStart, activeBusinessHours } = require('./businessHours')
 
 const NOW = new Date('2026-06-01T10:00:00Z')
@@ -133,4 +133,31 @@ test('a job started under the first release (a plain word, no stored interval) s
   await createNextOccurrence({ ...base(), recurrence: 'quarterly', recurrenceevery: null, recurrenceunit: null, scheduledfor: '2026-06-06T09:00:00Z' }, NOW)
   const p = db.tickets[0]
   assert.equal(p[10].toISOString(), '2026-09-06T09:00:00.000Z'); assert.equal(p[13], 3); assert.equal(p[14], 'month')
+})
+
+test('end date: the next one is made only while it falls on or before the end date', async () => {
+  reset(); db.agents = [{ name: 'Ann', email: 'ann@x.com' }]; db.helperEmails = []
+  // Monthly from 6 June: the next is 6 July. An end date of 6 July (any time that day) still allows it...
+  const next = await createNextOccurrence({ ...base(), recurrenceendsat: '2026-07-06T09:00:00Z' }, NOW)
+  assert.equal(next.scheduledFor.toISOString(), '2026-07-06T09:00:00.000Z')
+  assert.equal(db.tickets[0][15].toISOString ? db.tickets[0][15].toISOString() : db.tickets[0][15], '2026-07-06T09:00:00Z') // and carries the end date on
+  // ...but one day earlier means the series is over.
+  reset(); db.agents = [{ name: 'Ann', email: 'ann@x.com' }]; db.helperEmails = []
+  assert.equal(await createNextOccurrence({ ...base(), recurrenceendsat: '2026-07-05T23:59:00Z' }, NOW), null)
+  assert.equal(db.tickets.length, 0); assert.equal(emails.length, 0)
+  // No end date keeps going, with null stored.
+  reset(); db.agents = [{ name: 'Ann', email: 'ann@x.com' }]; db.helperEmails = []
+  await createNextOccurrence(base(), NOW)
+  assert.equal(db.tickets[0][15], null)
+})
+
+test('parseEndsAt: optional, must be a date after the first one, within ten years', () => {
+  const now = new Date('2026-06-01T10:00:00Z')
+  assert.deepEqual(parseEndsAt(undefined, '2026-06-10T09:00:00Z', now), { endsAt: null })
+  assert.deepEqual(parseEndsAt('', '2026-06-10T09:00:00Z', now), { endsAt: null })
+  assert.deepEqual(parseEndsAt(null, '2026-06-10T09:00:00Z', now), { endsAt: null })
+  assert.equal(parseEndsAt('2026-12-31T21:00:00Z', '2026-06-10T09:00:00Z', now).endsAt.toISOString(), '2026-12-31T21:00:00.000Z')
+  assert.match(parseEndsAt('nope', '2026-06-10T09:00:00Z', now).error, /valid end date/)
+  assert.match(parseEndsAt('2026-06-10T09:00:00Z', '2026-06-10T09:00:00Z', now).error, /after the first one/)
+  assert.match(parseEndsAt('2040-01-01T00:00:00Z', '2026-06-10T09:00:00Z', now).error, /within the next 10 years/)
 })

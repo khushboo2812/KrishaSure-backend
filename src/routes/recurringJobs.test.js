@@ -22,8 +22,8 @@ const fakePool = {
     if (/FROM Companies WHERE id/i.test(q)) return { rows: [{ timezone: 'UTC' }] }
     if (/^SELECT \* FROM RecurringJobs WHERE id/i.test(q)) return { rows: jobs.filter(j => String(j.id) === String(params[0]) && j.companyid === params[1]) }
     if (/^SELECT j\.\* FROM RecurringJobs j/i.test(q) || /^SELECT j\.\*, o\.name/i.test(q)) return { rows: jobs.filter(j => j.companyid === params[0]) }
-    if (/^INSERT INTO RecurringJobs/i.test(q)) { inserted.push(params); return { rows: [stored({ id: 50, title: params[1], repeatname: params[9], repeatevery: params[10], repeatunit: params[11], firstrunat: params[12], nextrunat: params[12], leaddays: params[13] })] } }
-    if (/^UPDATE RecurringJobs SET title/i.test(q)) { const j = jobs.find(x => x.id === params[13]); Object.assign(j, { title: params[0], repeatname: params[8], repeatevery: params[9], repeatunit: params[10], firstrunat: params[11], nextrunat: params[12] }); return { rows: [j] } }
+    if (/^INSERT INTO RecurringJobs/i.test(q)) { inserted.push(params); return { rows: [stored({ id: 50, title: params[1], repeatname: params[9], repeatevery: params[10], repeatunit: params[11], firstrunat: params[12], nextrunat: params[12], leaddays: params[13], endsat: params[15] })] } }
+    if (/^UPDATE RecurringJobs SET title/i.test(q)) { const j = jobs.find(x => x.id === params[14]); Object.assign(j, { title: params[0], repeatname: params[8], repeatevery: params[9], repeatunit: params[10], firstrunat: params[11], nextrunat: params[12], endsat: params[13] }); return { rows: [j] } }
     if (/^UPDATE RecurringJobs SET isActive = false/i.test(q)) { const j = jobs.find(x => x.id === params[0]); j.isactive = false; return { rows: [j] } }
     if (/^UPDATE RecurringJobs SET isActive = true/i.test(q)) { const j = jobs.find(x => x.id === params[1]); Object.assign(j, { isactive: true, nextrunat: params[0] }); return { rows: [j] } }
     if (/^DELETE FROM RecurringJobs/i.test(q)) { const before = jobs.length; jobs = jobs.filter(j => !(String(j.id) === String(params[0]) && j.companyid === params[1])); return { rowCount: before - jobs.length } }
@@ -110,4 +110,43 @@ test('pausing, resuming (past dates move on, nothing is raised for the pause) an
   assert.equal((await call('delete', '/:id', { params: { id: '2' } })).status, 404)
   assert.equal((await call('delete', '/:id', { params: { id: '1' } })).status, 200)
   assert.equal(jobs.filter(j => j.companyid === 5).length, 0)
+})
+
+test('end date: saved, validated, kept when not sent, changed or removed; the list shows ended and upcoming dates', async () => {
+  reset()
+  const end = inDays(120)
+  const made = await call('post', '/', { body: good({ endsAt: end.toISOString() }) })
+  assert.equal(made.status, 201)
+  assert.equal(inserted[0][15].getTime(), end.getTime())
+  assert.equal(made.body.endsAt.getTime(), end.getTime()); assert.equal(made.body.ended, false)
+  const bad = async (extra, re) => { const r = await call('post', '/', { body: good(extra) }); assert.equal(r.status, 400); assert.match(r.body.error, re) }
+  await bad({ endsAt: 'nope' }, /valid end date/)
+  await bad({ endsAt: inDays(2).toISOString() }, /after the first one/) // good() starts in 5 days
+  await bad({ endsAt: inDays(5000).toISOString() }, /within the next 10 years/)
+  assert.equal(inserted.length, 1)
+
+  // Editing without mentioning the end date keeps it; null removes it; a new date replaces it.
+  jobs[0].endsat = end
+  const keep = await call('put', '/:id', { params: { id: '1' }, body: good({ firstRunAt: jobs[0].nextrunat.toISOString(), repeatOptionId: undefined, title: 'Kept' }) })
+  assert.equal(keep.body.endsAt.getTime(), end.getTime())
+  const cleared = await call('put', '/:id', { params: { id: '1' }, body: good({ firstRunAt: jobs[0].nextrunat.toISOString(), repeatOptionId: undefined, endsAt: null }) })
+  assert.equal(cleared.body.endsAt, null)
+  const later = inDays(300)
+  const moved = await call('put', '/:id', { params: { id: '1' }, body: good({ firstRunAt: jobs[0].nextrunat.toISOString(), repeatOptionId: undefined, endsAt: later.toISOString() }) })
+  assert.equal(moved.body.endsAt.getTime(), later.getTime())
+  // Moving the next due date past the end date is refused rather than silently ending the job.
+  jobs[0].endsat = inDays(30)
+  const past = await call('put', '/:id', { params: { id: '1' }, body: good({ firstRunAt: inDays(40).toISOString(), repeatOptionId: undefined }) })
+  assert.equal(past.status, 400); assert.match(past.body.error, /after the first one/)
+
+  // The list: the next three due dates; an ended job has none and says so.
+  jobs[0].endsat = null; jobs[0].firstrunat = jobs[0].nextrunat
+  const listed = await call('get', '/')
+  assert.equal(listed.body[0].upcoming.length, 3); assert.equal(listed.body[0].ended, false)
+  assert.ok(listed.body[0].upcoming[1] > listed.body[0].upcoming[0])
+  jobs[0].endsat = new Date(jobs[0].nextrunat.getTime() + 40 * 864e5) // monthly: this one and the next fit, a third doesn't
+  assert.equal((await call('get', '/')).body[0].upcoming.length, 2)
+  jobs[0].nextrunat = inDays(-1); jobs[0].endsat = inDays(-2)
+  const ended = (await call('get', '/')).body[0]
+  assert.equal(ended.ended, true)
 })

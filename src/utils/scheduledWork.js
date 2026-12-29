@@ -12,6 +12,7 @@ const { escapeHtml } = require('./commentNotifications')
 
 const { intervalOf } = require('./repeatOptions')
 const MAX_YEARS_AHEAD = 2
+const MAX_END_YEARS_AHEAD = 10
 const REMINDER_HOURS_BEFORE = 24
 
 // Reads scheduledFor off a request body. Optional. `wantsRepeat` says the
@@ -32,6 +33,20 @@ function parseSchedule(input, now = new Date()) {
   }
   if (wantsRepeat && !scheduledFor) return { error: 'Pick a date and time for the first one before choosing a repeat.' }
   return { scheduledFor, wantsRepeat }
+}
+
+// Reads an optional end date for a repeat. Nothing is raised after it, so
+// it has to come after the first date. Returns { error } or { endsAt }
+// (endsAt is null when none was given).
+function parseEndsAt(raw, start, now = new Date()) {
+  if (raw === undefined || raw === null || raw === '') return { endsAt: null }
+  const endsAt = new Date(raw)
+  if (Number.isNaN(endsAt.getTime())) return { error: 'Pick a valid end date.' }
+  if (start && endsAt <= new Date(start)) return { error: 'The end date must be after the first one is due.' }
+  const limit = new Date(now)
+  limit.setUTCFullYear(limit.getUTCFullYear() + MAX_END_YEARS_AHEAD)
+  if (endsAt > limit) return { error: `Pick an end date within the next ${MAX_END_YEARS_AHEAD} years.` }
+  return { endsAt }
 }
 
 // The first occurrence after `now`, counted from the ticket's own date in
@@ -119,16 +134,18 @@ async function createNextOccurrence(ticket, now = new Date()) {
 
   const timeZone = await ticketTimeZone(ticket)
   const when = nextOccurrence(ticket.scheduledfor, interval, timeZone, now)
+  // The repeat has run its course: nothing is raised after its end date.
+  if (ticket.recurrenceendsat && when > new Date(ticket.recurrenceendsat)) return null
   const ownerStillHere = ticket.assignedto
     ? (await pool.query('SELECT email FROM Agents WHERE name = $1 AND companyId = $2', [ticket.assignedto, ticket.companyid])).rows.length > 0
     : false
   const assignedTo = ownerStillHere ? ticket.assignedto : null
   const newTicketId = await generateTicketId(pool)
   const inserted = await pool.query(
-    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurrence, recurrenceSeriesId, recurrenceEvery, recurrenceUnit)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
+    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurrence, recurrenceSeriesId, recurrenceEvery, recurrenceUnit, recurrenceEndsAt)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id`,
     [newTicketId, ticket.title, ticket.description, ticket.category, ticket.priority, assignedTo, ticket.clientemail, ticket.companyid, ticket.clientorgid || null,
-     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, ticket.recurrence, seriesId, interval.every, interval.unit]
+     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, ticket.recurrence, seriesId, interval.every, interval.unit, ticket.recurrenceendsat || null]
   )
   const newId = inserted.rows[0].id
   await pool.query(
@@ -204,4 +221,4 @@ async function runScheduledReminders() {
   }
 }
 
-module.exports = { parseSchedule, nextOccurrence, formatWhen, createNextOccurrence, runScheduledReminders }
+module.exports = { parseSchedule, parseEndsAt, nextOccurrence, formatWhen, createNextOccurrence, runScheduledReminders }

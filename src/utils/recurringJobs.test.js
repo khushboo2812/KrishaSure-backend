@@ -87,3 +87,11 @@ test('if raising fails the date is put back so the next run tries again', async 
   assert.equal((await runRecurringJobs(NOW)).length, 0)
   assert.equal(db.updates[1].restored.toISOString(), '2026-06-03T09:00:00.000Z')
 })
+
+test('a job already past its end date raises nothing', async () => {
+  reset(); db.jobs = [job({ endsat: new Date('2026-06-02T00:00:00Z') })] // next due 3 June, ended 2 June
+  assert.equal((await runRecurringJobs(NOW)).length, 0)
+  assert.equal(db.tickets.length, 0); assert.equal(db.updates.length, 0)
+  reset(); db.jobs = [job({ endsat: new Date('2026-06-03T09:00:00Z') })] // the end date is the last one
+  assert.equal((await runRecurringJobs(NOW)).length, 1)
+})

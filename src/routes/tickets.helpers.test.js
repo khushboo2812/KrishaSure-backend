@@ -299,3 +299,33 @@ test('resolving a repeating ticket creates the next one and says so', async () =
   const plain = await call('put', '/:id', U('Ann'), { body: { status: 'Resolved', assignedTo: 'Ann', resolvedAt: new Date().toISOString() } })
   assert.equal(plain.status, 200); assert.equal(plain.body.nextTicket, undefined); assert.equal(created.length, 0)
 })
+
+test('repeat end date: saved on create and on the schedule, validated, kept when not sent, cleared with null', async () => {
+  reset()
+  const first = inDays(3), end = inDays(60)
+  const ok = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: first, repeatOptionId: 3, repeatEndsAt: end }) })
+  assert.equal(ok.status, 201)
+  assert.equal(new Date(created[0][15]).getTime(), new Date(end).getTime())
+  const before = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: first, repeatOptionId: 3, repeatEndsAt: inDays(2) }) })
+  assert.equal(before.status, 400); assert.match(before.body.error, /after the first one/)
+  const noRepeat = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: first, repeatEndsAt: end }) })
+  assert.equal(noRepeat.status, 400); assert.match(noRepeat.body.error, /Choose a repeat before/)
+  assert.equal(created.length, 1)
+
+  const when = inDays(20)
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, repeatOptionId: 3, repeatEndsAt: end } })
+  assert.equal(new Date(scheduleUpdates[0][5]).getTime(), new Date(end).getTime())
+  // Moving the date without mentioning the end date keeps the one it has.
+  ticket.recurrence = 'Every 2 weeks'; ticket.recurrenceevery = 2; ticket.recurrenceunit = 'week'; ticket.recurrenceendsat = end
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, keepRepeat: true } })
+  assert.equal(new Date(scheduleUpdates[1][5]).getTime(), new Date(end).getTime())
+  // ...unless the new date is past it.
+  const late = await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: inDays(90), keepRepeat: true } })
+  assert.equal(late.status, 400); assert.match(late.body.error, /after the first one/)
+  // null removes it; no repeat means no end date.
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, keepRepeat: true, repeatEndsAt: null } })
+  assert.equal(scheduleUpdates[2][5], null)
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when } })
+  assert.equal(scheduleUpdates[3][5], null)
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, repeatEndsAt: end } })).status, 400)
+})

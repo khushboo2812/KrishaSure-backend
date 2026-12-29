@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS RecurringJobs (
   repeatUnit TEXT NOT NULL CHECK (repeatUnit IN ('day', 'week', 'month', 'year')),
   firstRunAt TIMESTAMPTZ NOT NULL,
   nextRunAt TIMESTAMPTZ NOT NULL,
+  endsAt TIMESTAMPTZ,
   leadDays INTEGER NOT NULL DEFAULT 3 CHECK (leadDays BETWEEN 0 AND 30),
   isActive BOOLEAN NOT NULL DEFAULT TRUE,
   lastRaisedAt TIMESTAMPTZ,
@@ -33,3 +34,8 @@ CREATE INDEX IF NOT EXISTS idx_recurringjobs_due ON RecurringJobs (nextRunAt) WH
 
 -- Which job raised a ticket (kept if the job is later deleted).
 ALTER TABLE Tickets ADD COLUMN IF NOT EXISTS recurringJobId INTEGER;
+
+-- Optional end dates: nothing is raised for a due date after the end date.
+-- Moving the end date later lets the job or repeat carry on.
+ALTER TABLE RecurringJobs ADD COLUMN IF NOT EXISTS endsAt TIMESTAMPTZ;
+ALTER TABLE Tickets ADD COLUMN IF NOT EXISTS recurrenceEndsAt TIMESTAMPTZ;

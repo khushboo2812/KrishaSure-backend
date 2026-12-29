@@ -31,6 +31,23 @@ function occurrenceAfter(job, after, timeZone) {
   return nextOccurrence(job.firstrunat, { every: job.repeatevery, unit: job.repeatunit }, timeZone, after)
 }
 
+// The next few due dates of a job (starting with the one coming up),
+// stopping at its end date. Empty for a paused or ended job.
+const UPCOMING_COUNT = 3
+function upcomingDates(job, timeZone, count = UPCOMING_COUNT) {
+  if (!job.isactive || !job.nextrunat) return []
+  const endsAt = job.endsat ? new Date(job.endsat) : null
+  const dates = []
+  let current = new Date(job.nextrunat)
+  while (dates.length < count && (!endsAt || current <= endsAt)) {
+    dates.push(current)
+    const next = occurrenceAfter(job, current, timeZone)
+    if (!next || next <= current) break
+    current = next
+  }
+  return dates
+}
+
 // Checks the fields of a job from a request body against the company's
 // own data. Returns { error, status } or { values } ready to store.
 async function validateJobInput(companyId, body) {
@@ -137,7 +154,8 @@ async function raiseTicketForJob(job, when) {
 async function runRecurringJobs(now = new Date()) {
   const due = await pool.query(
     `SELECT * FROM RecurringJobs
-     WHERE isActive = true AND nextRunAt <= $1::timestamptz + (leadDays || ' days')::interval
+     WHERE isActive = true AND (endsAt IS NULL OR nextRunAt <= endsAt)
+       AND nextRunAt <= $1::timestamptz + (leadDays || ' days')::interval
      ORDER BY nextRunAt`,
     [now]
   )
@@ -146,6 +164,7 @@ async function runRecurringJobs(now = new Date()) {
     try {
       const timeZone = await timeZoneFor(job.companyid, job.clientorgid)
       const occurrence = new Date(job.nextrunat)
+      if (job.endsat && occurrence > new Date(job.endsat)) continue // already past its end date
       const following = occurrenceAfter(job, occurrence, timeZone)
       const claimed = await pool.query(
         'UPDATE RecurringJobs SET nextRunAt = $1, lastRaisedAt = CASE WHEN $4 THEN NOW() ELSE lastRaisedAt END WHERE id = $2 AND date_trunc(\'milliseconds\', nextRunAt) = date_trunc(\'milliseconds\', $3::timestamptz) AND isActive = true RETURNING id',
@@ -169,4 +188,4 @@ async function runRecurringJobs(now = new Date()) {
   return raised
 }
 
-module.exports = { MAX_LEAD_DAYS, DEFAULT_LEAD_DAYS, validateJobInput, raiseTicketForJob, runRecurringJobs, occurrenceAfter, timeZoneFor }
+module.exports = { MAX_LEAD_DAYS, DEFAULT_LEAD_DAYS, validateJobInput, raiseTicketForJob, runRecurringJobs, occurrenceAfter, upcomingDates, timeZoneFor }

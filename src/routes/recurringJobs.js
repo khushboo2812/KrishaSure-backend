@@ -3,11 +3,11 @@ const express = require('express')
 const router = express.Router()
 const { pool } = require('../config/db')
 const { authenticateToken, requireSuperadmin } = require('../middleware/auth')
-const { parseSchedule } = require('../utils/scheduledWork')
+const { parseSchedule, parseEndsAt } = require('../utils/scheduledWork')
 const { resolveRepeat } = require('../utils/repeatOptions')
-const { validateJobInput, occurrenceAfter, timeZoneFor } = require('../utils/recurringJobs')
+const { validateJobInput, occurrenceAfter, upcomingDates, timeZoneFor } = require('../utils/recurringJobs')
 
-const toJson = r => ({
+const toJson = (r, upcoming = []) => ({
   id: r.id,
   title: r.title,
   description: r.description,
@@ -22,6 +22,10 @@ const toJson = r => ({
   repeatUnit: r.repeatunit,
   firstRunAt: r.firstrunat,
   nextRunAt: r.nextrunat,
+  endsAt: r.endsat || null,
+  // Past its end date: nothing more will be raised (until the end date is moved).
+  ended: !!(r.endsat && new Date(r.nextrunat) > new Date(r.endsat)),
+  upcoming,
   leadDays: r.leaddays,
   isActive: r.isactive,
   lastRaisedAt: r.lastraisedat
@@ -37,7 +41,14 @@ router.get('/', async (req, res) => {
        WHERE j.companyId = $1 ORDER BY j.isActive DESC, j.nextRunAt`,
       [req.user.companyId]
     )
-    res.json(result.rows.map(toJson))
+    const zones = {}
+    const jobs = []
+    for (const r of result.rows) {
+      const key = `${r.companyid}:${r.clientorgid || ''}`
+      if (!zones[key]) zones[key] = await timeZoneFor(r.companyid, r.clientorgid)
+      jobs.push(toJson(r, upcomingDates(r, zones[key])))
+    }
+    res.json(jobs)
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -53,12 +64,14 @@ router.post('/', async (req, res) => {
     if (!schedule.scheduledFor) return res.status(400).json({ error: 'Pick when the first one is due.' })
     const picked = await resolveRepeat(pool, companyId, { repeatOptionId: req.body.repeatOptionId }, null)
     if (picked.error) return res.status(picked.status || 400).json({ error: picked.error })
+    const end = parseEndsAt(req.body.endsAt, schedule.scheduledFor)
+    if (end.error) return res.status(400).json({ error: end.error })
 
     const x = v.values
     const inserted = await pool.query(
-      `INSERT INTO RecurringJobs (companyId, title, description, category, priority, clientEmail, clientOrgId, assignedTo, helpers, repeatName, repeatEvery, repeatUnit, firstRunAt, nextRunAt, leadDays, createdBy)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14, $15) RETURNING *`,
-      [companyId, x.title, x.description, x.category, x.priority, email, x.clientOrgId, x.assignedTo, x.helpers, picked.repeat.name, picked.repeat.every, picked.repeat.unit, schedule.scheduledFor, x.leadDays, name]
+      `INSERT INTO RecurringJobs (companyId, title, description, category, priority, clientEmail, clientOrgId, assignedTo, helpers, repeatName, repeatEvery, repeatUnit, firstRunAt, nextRunAt, leadDays, createdBy, endsAt)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14, $15, $16) RETURNING *`,
+      [companyId, x.title, x.description, x.category, x.priority, email, x.clientOrgId, x.assignedTo, x.helpers, picked.repeat.name, picked.repeat.every, picked.repeat.unit, schedule.scheduledFor, x.leadDays, name, end.endsAt]
     )
     res.status(201).json(toJson(inserted.rows[0]))
   } catch (err) {
@@ -106,12 +119,16 @@ router.put('/:id', async (req, res) => {
       firstRunAt = nextRunAt
     }
 
+    // Not sending endsAt keeps the current end date; sending null or '' removes it.
+    const end = parseEndsAt(req.body.endsAt === undefined ? job.endsat : req.body.endsAt, nextRunAt)
+    if (end.error) return res.status(400).json({ error: end.error })
+
     const x = v.values
     const updated = await pool.query(
       `UPDATE RecurringJobs SET title = $1, description = $2, category = $3, priority = $4, clientOrgId = $5, assignedTo = $6, helpers = $7, leadDays = $8,
-         repeatName = $9, repeatEvery = $10, repeatUnit = $11, firstRunAt = $12, nextRunAt = $13
-       WHERE id = $14 AND companyId = $15 RETURNING *`,
-      [x.title, x.description, x.category, x.priority, x.clientOrgId, x.assignedTo, x.helpers, x.leadDays, repeat.name, repeat.every, repeat.unit, firstRunAt, nextRunAt, job.id, companyId]
+         repeatName = $9, repeatEvery = $10, repeatUnit = $11, firstRunAt = $12, nextRunAt = $13, endsAt = $14
+       WHERE id = $15 AND companyId = $16 RETURNING *`,
+      [x.title, x.description, x.category, x.priority, x.clientOrgId, x.assignedTo, x.helpers, x.leadDays, repeat.name, repeat.every, repeat.unit, firstRunAt, nextRunAt, end.endsAt, job.id, companyId]
     )
     res.json(toJson(updated.rows[0]))
   } catch (err) {
