@@ -3,7 +3,7 @@ const router = express.Router()
 const { pool } = require('../config/db')
 const { authenticateToken, requireSuperadmin } = require('../middleware/auth')
 const { parseWindow, buildTrendSeries } = require('../utils/reportTrends')
-const { activeBusinessHours, getEffectiveBusinessHours } = require('../utils/businessHours')
+const { activeBusinessHours, getEffectiveBusinessHours, roundStart } = require('../utils/businessHours')
 const { getTeamMembers } = require('../utils/agentScope')
 const { resolveSlaRule, getCompanyBusinessHours, getClientOrgBusinessHoursById, getCategoryNameToId } = require('../utils/slaData')
 
@@ -16,7 +16,7 @@ const { resolveSlaRule, getCompanyBusinessHours, getClientOrgBusinessHoursById, 
 // sort order, audit trail) — this only affects which timestamp counts
 // as the start of the *current* open/resolved round.
 function getTimerStart(ticket) {
-  return ticket.reopenedat || ticket.createdat
+  return roundStart(ticket)
 }
 
 // SLA eligibility/breach can't be a SQL EXTRACT(EPOCH ...) comparison
@@ -50,7 +50,7 @@ async function computeAgentPerformance(companyId, start, agentRows) {
   // in-window stats and the live open count both come from this one
   // set, computed in JS below rather than as separate SQL aggregates.
   const ticketsResult = await pool.query(
-    `SELECT t.id, t.assignedTo, t.status, t.priority, t.category, t.createdAt, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
+    `SELECT t.id, t.assignedTo, t.status, t.priority, t.category, t.createdAt, t.scheduledFor, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
      FROM Tickets t
      JOIN Agents a ON a.name = t.assignedTo AND a.companyId = t.companyId
      WHERE t.companyId = $1`,
@@ -150,7 +150,7 @@ router.get('/my-performance', authenticateToken, async (req, res) => {
       `SELECT
          COUNT(*) FILTER (WHERE status = 'Resolved' AND resolvedAt >= $3) AS resolvedcount,
          COUNT(*) FILTER (WHERE status != 'Resolved') AS opencount,
-         AVG(EXTRACT(EPOCH FROM (resolvedAt - createdAt))) FILTER (WHERE status = 'Resolved' AND resolvedAt >= $3) AS avgresolutionseconds
+         AVG(GREATEST(EXTRACT(EPOCH FROM (resolvedAt - COALESCE(scheduledFor, createdAt))), 0)) FILTER (WHERE status = 'Resolved' AND resolvedAt >= $3) AS avgresolutionseconds
        FROM Tickets
        WHERE companyId = $1 AND assignedTo = $2`,
       [companyId, name, start]
@@ -206,7 +206,7 @@ async function computeTicketTrends(companyId, query, assigneeNames) {
   // within-SLA classification per ticket happens in JS, since that
   // needs the business-hours-aware algorithm SQL can't run.
   const resolvedRawResult = await pool.query(
-    `SELECT date_trunc($1, t.resolvedAt) AS bucket, t.priority, t.category, t.createdAt, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
+    `SELECT date_trunc($1, t.resolvedAt) AS bucket, t.priority, t.category, t.createdAt, t.scheduledFor, t.resolvedAt, t.reopenedAt, t.clientOrgId, t.pausedBusinessHours, t.pendingSince
      FROM Tickets t
      WHERE t.companyId = $2 AND t.status = 'Resolved' AND t.resolvedAt >= $3${scopeSql.replace('assignedTo', 't.assignedTo')}`,
     [bucket, companyId, start, ...scopeParams]

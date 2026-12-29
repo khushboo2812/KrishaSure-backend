@@ -1,7 +1,7 @@
 const { pool } = require('../config/db')
 const { sendEmail } = require('../config/email')
 const { getTicketReplyFromAddress } = require('./supportEmail')
-const { businessHoursElapsed, getEffectiveBusinessHours } = require('./businessHours')
+const { businessHoursElapsed, getEffectiveBusinessHours, roundStart: ticketRoundStart } = require('./businessHours')
 const { workingDaysBetween } = require('./workingDays')
 const { escapeHtml } = require('./commentNotifications')
 const { EMAIL_LOGO } = require('./emailBranding')
@@ -45,7 +45,7 @@ async function getTicketBusinessHours(ticket) {
 // case a ticket went Pending before being reopened.
 async function currentPendingHours(ticket, now = new Date()) {
   if (!ticket.pendingsince) return 0
-  const roundStart = ticket.reopenedat || ticket.createdat
+  const roundStart = ticketRoundStart(ticket)
   const from = new Date(ticket.pendingsince) > new Date(roundStart) ? ticket.pendingsince : roundStart
   return businessHoursElapsed(from, now, await getTicketBusinessHours(ticket))
 }
@@ -155,6 +155,8 @@ async function runPendingFollowUps(now = new Date()) {
         )
         if (result.rowCount === 0) continue
         await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, 'Auto-resolved (no client reply)', 'KrishaSure'])
+        // A repeating job that closes itself still needs its next occurrence.
+        try { await require('./scheduledWork').createNextOccurrence(ticket) } catch (err) { console.error('Next scheduled ticket failed:', err.message) }
 
         const agentEmail = await getAgentEmail(ticket)
         sendEmail(
@@ -191,6 +193,7 @@ async function runPendingFollowUps(now = new Date()) {
 }
 
 module.exports = {
+  getTicketBusinessHours,
   markPending,
   resumeFromPending,
   currentPendingHours,

@@ -14,7 +14,7 @@ const agents = [
   { name: 'Sup', email: 'sup@x.com', manageremail: null, skills: 'Network' }
 ]
 const roles = { 'sup@x.com': 'supplier' }
-let ticket, helpers, hours, history, emails, created
+let ticket, helpers, hours, history, emails, created, seriesUpdates, scheduleUpdates
 function reset() {
   ticket = { id: 7, ticketid: 'KS-007', title: 'Server room', category: 'General', assignedto: 'Ann', status: 'Open/Assigned', clientemail: 'c@x.com', clientorgid: null, companyid: 5 }
   helpers = []
@@ -22,6 +22,8 @@ function reset() {
   history = []
   emails = []
   created = []
+  seriesUpdates = []
+  scheduleUpdates = []
 }
 const fakePool = {
   query: async (sql, params = []) => {
@@ -42,6 +44,13 @@ const fakePool = {
     if (/^INSERT INTO TicketHistory/i.test(q)) { history.push(params[1]); return { rows: [] } }
     if (/^INSERT INTO HoursLog/i.test(q)) { hours.push({ hoursspent: String(params[1]), loggedby: params[2], note: params[3], loggedat: new Date(), name: agents.find(a => a.email === params[2])?.name || params[2] }); return { rows: [] } }
     if (/FROM HoursLog h/i.test(q)) return { rows: hours }
+    if (/^UPDATE Tickets SET recurrenceSeriesId = id/i.test(q)) { seriesUpdates.push(params[0]); return { rows: [] } }
+    if (/^UPDATE Tickets SET scheduledFor/i.test(q)) { scheduleUpdates.push(params); return { rows: [] } }
+    if (/^UPDATE Tickets SET status/i.test(q)) return { rows: [] }
+    if (/^SELECT 1 FROM Tickets WHERE recurrenceSeriesId/i.test(q)) return { rows: [] }
+    if (/^SELECT a\.email FROM TicketHelpers h JOIN Agents/i.test(q)) return { rows: [] }
+    if (/FROM Companies WHERE id/i.test(q)) return { rows: [{ businessdays: 'Mon,Tue,Wed,Thu,Fri', businesshoursstart: '09:00', businesshoursend: '17:00', timezone: 'Africa/Nairobi' }] }
+    if (/FROM RepeatOptions WHERE id/i.test(q)) return { rows: String(params[0]) === '3' ? [{ name: 'Every 2 weeks', everyn: 2, unit: 'week' }] : [] }
     if (/^INSERT INTO Tickets /i.test(q)) { created.push(params); return { rows: [{ id: 99 }] } }
     if (/FROM Memberships m JOIN People p/i.test(q)) return { rows: [] }
     if (/^SELECT email FROM Agents WHERE name/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a ? [{ email: a.email }] : [] } }
@@ -214,4 +223,79 @@ test('the platform owner viewing a company can add helpers when raising a ticket
   const r = await call('post', '/', { role: 'platform_owner', email: 'owner@x.com', name: 'Owner', companyId: 5 }, { body: newTicket({ helpers: ['Tom'] }) })
   assert.equal(r.status, 201)
   assert.deepEqual(helpers, ['Tom'])
+})
+
+// ---- Scheduled and repeating work ---------------------------------------
+const inDays = n => new Date(Date.now() + n * 864e5).toISOString()
+
+test('an agent or admin can schedule a ticket and make it repeat', async () => {
+  reset()
+  const r = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(10), repeatOptionId: 3 }) })
+  assert.equal(r.status, 201)
+  const p = created[0]
+  assert.ok(p[11] instanceof Date && p[11] > new Date())
+  assert.deepEqual([p[12], p[13], p[14]], ['Every 2 weeks', 2, 'week']) // the choice's interval is copied onto the ticket
+  assert.deepEqual(seriesUpdates, [99]) // the first ticket names its own series
+  reset()
+  assert.equal((await call('post', '/', admin, { body: newTicket({ scheduledFor: inDays(3) }) })).status, 201)
+  assert.equal(seriesUpdates.length, 0) // a one-off has no series
+  assert.equal(created[0][12], null)
+  // The first release's words still work.
+  reset()
+  await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(10), recurrence: 'monthly' }) })
+  assert.deepEqual([created[0][12], created[0][13], created[0][14]], ['Every month', 1, 'month'])
+})
+
+test('scheduling rules at creation: staff only, future date, a repeat needs a date', async () => {
+  reset()
+  assert.equal((await call('post', '/', U('Cli', 'client'), { body: newTicket({ assignedTo: undefined, scheduledFor: inDays(3) }) })).status, 403)
+  const past = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(-1) }) })
+  assert.equal(past.status, 400); assert.match(past.body.error, /future/)
+  const noDate = await call('post', '/', U('Meera'), { body: newTicket({ repeatOptionId: 3 }) })
+  assert.equal(noDate.status, 400)
+  const gone = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(3), repeatOptionId: 99 }) })
+  assert.equal(gone.status, 404); assert.match(gone.body.error, /no longer exists/)
+  assert.equal(created.length, 0)
+  // An ordinary ticket is untouched.
+  assert.equal((await call('post', '/', U('Meera'), { body: newTicket() })).status, 201)
+  assert.equal(created[0][11], null)
+})
+
+test('the owner can reschedule, stop the repeat or clear the schedule; others cannot', async () => {
+  reset()
+  const when = inDays(20)
+  const r = await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, repeatOptionId: 3 } })
+  assert.equal(r.status, 200)
+  assert.deepEqual(scheduleUpdates[0].slice(1, 5), ['Every 2 weeks', 2, 'week', 7]) // series id falls back to the ticket
+  assert.match(history[0], /Scheduled for .*repeats: Every 2 weeks/)
+  // Moving the date but keeping the repeat the ticket already has (even if its choice was later deleted).
+  ticket.recurrence = 'Every 6 months'; ticket.recurrenceevery = 6; ticket.recurrenceunit = 'month'
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, keepRepeat: true } })
+  assert.deepEqual(scheduleUpdates[1].slice(1, 4), ['Every 6 months', 6, 'month'])
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, repeatOptionId: 99 } })).status, 404)
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when } })
+  assert.equal(scheduleUpdates[2][1], null) // repeat stopped, date kept
+  await call('put', '/:id/schedule', admin, { body: {} })
+  assert.deepEqual(scheduleUpdates[3].slice(0, 4), [null, null, null, null])
+  assert.equal(history[history.length - 1], 'Schedule removed')
+  helpers = ['Tom'] // a helper can reach the ticket but not change its schedule
+  assert.equal((await call('put', '/:id/schedule', U('Tom'), { body: { scheduledFor: when } })).status, 403)
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: inDays(-2) } })).status, 400)
+  ticket.status = 'Resolved'
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when } })).status, 400)
+})
+
+test('resolving a repeating ticket creates the next one and says so', async () => {
+  reset()
+  ticket.recurrence = 'Every week'; ticket.recurrenceevery = 1; ticket.recurrenceunit = 'week'; ticket.scheduledfor = inDays(-3); ticket.recurrenceseriesid = 7; ticket.description = 'd'; ticket.priority = 'Low'
+  const r = await call('put', '/:id', U('Ann'), { body: { status: 'Resolved', assignedTo: 'Ann', resolvedAt: new Date().toISOString() } })
+  assert.equal(r.status, 200)
+  assert.equal(r.body.nextTicket.ticketId, 'KS-100')
+  assert.equal(created.length, 1)
+  assert.equal(created[0][11], 'Every week')
+  assert.ok(created[0][10] > new Date()) // the next one is in the future
+  // An ordinary ticket resolves exactly as before.
+  reset()
+  const plain = await call('put', '/:id', U('Ann'), { body: { status: 'Resolved', assignedTo: 'Ann', resolvedAt: new Date().toISOString() } })
+  assert.equal(plain.status, 200); assert.equal(plain.body.nextTicket, undefined); assert.equal(created.length, 0)
 })
