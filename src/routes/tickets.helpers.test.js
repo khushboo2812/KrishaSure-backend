@@ -14,7 +14,7 @@ const agents = [
   { name: 'Sup', email: 'sup@x.com', manageremail: null, skills: 'Network' }
 ]
 const roles = { 'sup@x.com': 'supplier' }
-let ticket, helpers, hours, history, emails, subjects, created, seriesUpdates, scheduleUpdates
+let jobInserts, failJobInsert, ticketRestores, ticket, helpers, hours, history, emails, subjects, created, seriesUpdates, scheduleUpdates
 function reset() {
   ticket = { id: 7, ticketid: 'KS-007', title: 'Server room', category: 'General', assignedto: 'Ann', status: 'Open/Assigned', clientemail: 'c@x.com', clientorgid: null, companyid: 5 }
   helpers = []
@@ -22,6 +22,9 @@ function reset() {
   history = []
   emails = []
   subjects = []
+  jobInserts = []
+  failJobInsert = false
+  ticketRestores = []
   created = []
   seriesUpdates = []
   scheduleUpdates = []
@@ -29,7 +32,7 @@ function reset() {
 const fakePool = {
   query: async (sql, params = []) => {
     const q = sql.replace(/\s+/g, ' ').trim()
-    if (/^SELECT \* FROM Tickets WHERE id = \$1 AND companyId = \$2/i.test(q)) return { rows: String(params[0]) === '7' ? [ticket] : [] }
+    if (/^SELECT \* FROM Tickets WHERE id = \$1 AND companyId = \$2/i.test(q)) return { rows: String(params[0]) === '7' ? [{ ...ticket }] : [] }
     if (/^SELECT name, email, managerEmail FROM Agents/i.test(q) || /^SELECT id, name, email, managerEmail FROM Agents/i.test(q)) return { rows: agents }
     if (/^SELECT skills FROM Agents/i.test(q)) return { rows: [{ skills: agents.find(a => a.email === params[0])?.skills || null }] }
     if (/^SELECT name FROM Agents WHERE LOWER\(email\)/i.test(q)) { const a = agents.find(x => x.email === String(params[0]).toLowerCase()); return { rows: a ? [{ name: a.name }] : [] } }
@@ -54,6 +57,16 @@ const fakePool = {
     if (/FROM RepeatOptions WHERE id/i.test(q)) return { rows: String(params[0]) === '3' ? [{ name: 'Every 2 weeks', everyn: 2, unit: 'week' }] : [] }
     if (/^INSERT INTO Tickets /i.test(q)) { created.push(params); return { rows: [{ id: 99 }] } }
     if (/FROM Memberships m JOIN People p/i.test(q)) return { rows: [] }
+    if (/^SELECT 1 FROM Categories/i.test(q)) return { rows: params[0] === 'General' ? [{}] : [] }
+    if (/^SELECT name FROM Agents WHERE name = ANY/i.test(q)) return { rows: agents.filter(x => params[0].includes(x.name)) }
+    if (/^UPDATE Tickets SET recurrence = NULL/i.test(q)) {
+      if (!ticket.recurrence) return { rows: [] }
+      ticket.recurrence = null; ticket.recurrenceevery = null; ticket.recurrenceunit = null; ticket.recurrenceendsat = null; ticket.recurrenceseriesid = null
+      return { rows: [{ id: ticket.id }] }
+    }
+    if (/^UPDATE Tickets SET recurrence = \$1/i.test(q)) { ticketRestores.push(params); ticket.recurrence = params[0]; return { rows: [] } }
+    if (/^INSERT INTO RecurringJobs/i.test(q)) { if (failJobInsert) throw new Error('db down'); jobInserts.push(params); return { rows: [{ id: 42 }] } }
+    if (/^UPDATE Tickets SET recurringJobId/i.test(q)) { ticket.recurringjobid = params[0]; return { rows: [] } }
     if (/^SELECT email FROM Agents WHERE name/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a ? [{ email: a.email }] : [] } }
     if (/FROM ClientOrganizations|FROM SupportEmails|supportEmail/i.test(q)) return { rows: [] }
     throw new Error('unexpected query: ' + q.slice(0, 90))
@@ -394,4 +407,57 @@ test('email the client now: to everyone listed, only by those who manage the sch
   const none = await call('post', '/:id/notify-client', U('Ann')); assert.equal(none.status, 400); assert.match(none.body.error, /client email address/)
   ticket.notifyemails = 'ops@globex.com'; ticket.status = 'Resolved'
   assert.equal((await call('post', '/:id/notify-client', U('Ann'))).status, 400)
+})
+
+const repeating = () => Object.assign(ticket, { scheduledfor: inDays(10), recurrence: 'Every 6 months', recurrenceevery: 6, recurrenceunit: 'month', description: 'Check PCs', priority: 'Low', notifyemails: 'ops@globex.com', recurrenceseriesid: 7 })
+
+test('next due: shown for an open repeating ticket, empty once the end date has passed or with no repeat', async () => {
+  reset(); repeating()
+  const r = await call('get', '/:id/next-due', U('Ann'))
+  assert.equal(r.body.repeats, true)
+  const first = new Date(ticket.scheduledfor)
+  assert.ok(r.body.nextDue > first && r.body.nextDue.getUTCMonth() === (first.getUTCMonth() + 6) % 12)
+  ticket.recurrenceendsat = inDays(30) // ends before the next one
+  const ended = await call('get', '/:id/next-due', U('Ann'))
+  assert.equal(ended.body.repeats, true); assert.equal(ended.body.nextDue, null)
+  reset(); assert.deepEqual((await call('get', '/:id/next-due', U('Ann'))).body, { repeats: false, nextDue: null })
+  repeating(); ticket.status = 'Resolved'
+  assert.equal((await call('get', '/:id/next-due', U('Ann'))).body.repeats, false)
+})
+
+test('make a recurring job from a repeating ticket: the job takes over, the ticket stays as the first run', async () => {
+  reset(); repeating(); helpers = ['Tom']; ticket.recurrenceendsat = inDays(900)
+  const first = ticket.scheduledfor, ends = ticket.recurrenceendsat
+  const r = await call('post', '/:id/make-recurring-job', admin)
+  assert.equal(r.status, 201); assert.equal(r.body.jobId, 42)
+  const p = jobInserts[0]
+  assert.equal(p[1], 'Server room'); assert.equal(p[7], 'Ann'); assert.deepEqual(p[8], ['Tom'])
+  assert.deepEqual([p[9], p[10], p[11]], ['Every 6 months', 6, 'month'])
+  assert.equal(p[12], first) // counted from the ticket's own date, so no drift
+  assert.ok(new Date(p[13]) > new Date(first)) // the next one, not the ticket itself
+  assert.equal(p[16], ends); assert.equal(p[17], 'ops@globex.com')
+  assert.equal(ticket.recurrence, null); assert.equal(ticket.recurringjobid, 42) // its own repeat is off, and it knows its job
+  assert.match(history[history.length - 1], /Made a recurring job \(Every 6 months\)/)
+  // A second click doesn't make another job.
+  assert.equal((await call('post', '/:id/make-recurring-job', admin)).status, 400)
+  assert.equal(jobInserts.length, 1)
+})
+
+test('make a recurring job: admins only, needs a repeat, not resolved, not past the end date, put back if saving fails', async () => {
+  reset(); repeating()
+  assert.equal((await call('post', '/:id/make-recurring-job', U('Ann'))).status, 403)
+  ticket.recurrenceendsat = inDays(30)
+  const past = await call('post', '/:id/make-recurring-job', admin)
+  assert.equal(past.status, 400); assert.match(past.body.error, /nothing left to repeat/)
+  assert.equal(ticket.recurrence, 'Every 6 months') // untouched
+  reset(); repeating(); ticket.status = 'Resolved'
+  assert.equal((await call('post', '/:id/make-recurring-job', admin)).status, 400)
+  reset(); repeating(); ticket.recurrence = null; ticket.recurrenceevery = null; ticket.recurrenceunit = null
+  assert.equal((await call('post', '/:id/make-recurring-job', admin)).status, 400)
+  reset(); repeating(); failJobInsert = true
+  assert.equal((await call('post', '/:id/make-recurring-job', admin)).status, 500)
+  assert.equal(ticket.recurrence, 'Every 6 months'); assert.equal(ticketRestores.length, 1) // the repeat was put back
+  reset(); repeating(); ticket.category = 'Gone'
+  const bad = await call('post', '/:id/make-recurring-job', admin)
+  assert.equal(bad.status, 400); assert.equal(ticket.recurrence, 'Every 6 months')
 })
