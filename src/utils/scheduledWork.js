@@ -10,22 +10,17 @@ const { getZonedParts, zonedTimeToUtc } = require('./businessHours')
 const { EMAIL_LOGO } = require('./emailBranding')
 const { escapeHtml } = require('./commentNotifications')
 
-const RECURRENCES = {
-  weekly: { days: 7 },
-  monthly: { months: 1 },
-  quarterly: { months: 3 },
-  yearly: { months: 12 }
-}
-const RECURRENCE_LABELS = { weekly: 'every week', monthly: 'every month', quarterly: 'every 3 months', yearly: 'every year' }
+const { intervalOf } = require('./repeatOptions')
 const MAX_YEARS_AHEAD = 2
 const REMINDER_HOURS_BEFORE = 24
 
-// Reads scheduledFor / recurrence off a request body. Both are optional;
-// a repeat needs a date. Returns { error } or { scheduledFor, recurrence }
-// (both null when neither was given).
+// Reads scheduledFor off a request body. Optional. `wantsRepeat` says the
+// request also asks for a repeat (which needs a date); which repeat it is
+// gets looked up by resolveRepeat (utils/repeatOptions.js).
+// Returns { error } or { scheduledFor, wantsRepeat }.
 function parseSchedule(input, now = new Date()) {
   const rawWhen = input && input.scheduledFor
-  const rawRepeat = input && input.recurrence
+  const wantsRepeat = !!(input && (input.repeatOptionId || input.keepRepeat || input.recurrence))
   let scheduledFor = null
   if (rawWhen) {
     scheduledFor = new Date(rawWhen)
@@ -35,13 +30,8 @@ function parseSchedule(input, now = new Date()) {
     limit.setUTCFullYear(limit.getUTCFullYear() + MAX_YEARS_AHEAD)
     if (scheduledFor > limit) return { error: `Pick a date within the next ${MAX_YEARS_AHEAD} years.` }
   }
-  let recurrence = null
-  if (rawRepeat) {
-    if (!RECURRENCES[rawRepeat]) return { error: 'Repeat must be weekly, monthly, quarterly or yearly.' }
-    if (!scheduledFor) return { error: 'Pick a date and time for the first one before choosing a repeat.' }
-    recurrence = rawRepeat
-  }
-  return { scheduledFor, recurrence }
+  if (wantsRepeat && !scheduledFor) return { error: 'Pick a date and time for the first one before choosing a repeat.' }
+  return { scheduledFor, wantsRepeat }
 }
 
 // The first occurrence after `now`, counted from the ticket's own date in
@@ -49,8 +39,14 @@ function parseSchedule(input, now = new Date()) {
 // daylight-saving changes. Each step is counted from the original date
 // (not the previous one) so a month-end doesn't drift: Jan 31 -> Feb 28
 // -> Mar 31.
-function nextOccurrence(from, recurrence, timeZone, now = new Date()) {
-  const rule = RECURRENCES[recurrence]
+function nextOccurrence(from, interval, timeZone, now = new Date()) {
+  const n = interval && Number(interval.every)
+  const rule = !n ? null
+    : interval.unit === 'day' ? { days: n }
+    : interval.unit === 'week' ? { days: 7 * n }
+    : interval.unit === 'month' ? { months: n }
+    : interval.unit === 'year' ? { months: 12 * n }
+    : null
   if (!rule) return null
   const p = getZonedParts(new Date(from), timeZone)
   let next = new Date(from)
@@ -112,7 +108,8 @@ async function ownerAndHelperEmails(ticket) {
 // nothing if another ticket in the series is still open, so resolving,
 // reopening and resolving again never doubles it up.
 async function createNextOccurrence(ticket, now = new Date()) {
-  if (!ticket.recurrence || !ticket.scheduledfor) return null
+  const interval = intervalOf(ticket)
+  if (!interval || !ticket.scheduledfor) return null
   const seriesId = ticket.recurrenceseriesid || ticket.id
   const stillOpen = await pool.query(
     "SELECT 1 FROM Tickets WHERE recurrenceSeriesId = $1 AND status <> 'Resolved' AND id <> $2 LIMIT 1",
@@ -121,17 +118,17 @@ async function createNextOccurrence(ticket, now = new Date()) {
   if (stillOpen.rows.length > 0) return null
 
   const timeZone = await ticketTimeZone(ticket)
-  const when = nextOccurrence(ticket.scheduledfor, ticket.recurrence, timeZone, now)
+  const when = nextOccurrence(ticket.scheduledfor, interval, timeZone, now)
   const ownerStillHere = ticket.assignedto
     ? (await pool.query('SELECT email FROM Agents WHERE name = $1 AND companyId = $2', [ticket.assignedto, ticket.companyid])).rows.length > 0
     : false
   const assignedTo = ownerStillHere ? ticket.assignedto : null
   const newTicketId = await generateTicketId(pool)
   const inserted = await pool.query(
-    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurrence, recurrenceSeriesId)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+    `INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, scheduledFor, recurrence, recurrenceSeriesId, recurrenceEvery, recurrenceUnit)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
     [newTicketId, ticket.title, ticket.description, ticket.category, ticket.priority, assignedTo, ticket.clientemail, ticket.companyid, ticket.clientorgid || null,
-     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, ticket.recurrence, seriesId]
+     assignedTo ? 'Open/Assigned' : 'Open/Unassigned', when, ticket.recurrence, seriesId, interval.every, interval.unit]
   )
   const newId = inserted.rows[0].id
   await pool.query(
@@ -143,7 +140,7 @@ async function createNextOccurrence(ticket, now = new Date()) {
     [newId, ticket.id, ticket.companyid, assignedTo || '']
   )
   await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)',
-    [newId, `Created automatically as the next ${ticket.recurrence} occurrence of ${ticket.ticketid}`, 'KrishaSure'])
+    [newId, `Created automatically as the next occurrence of ${ticket.ticketid} (${ticket.recurrence})`, 'KrishaSure'])
 
   const next = { id: newId, ticketId: newTicketId, scheduledFor: when }
   const { owner, helpers } = await ownerAndHelperEmails({ ...ticket, id: newId, assignedto: assignedTo })
@@ -153,7 +150,7 @@ async function createNextOccurrence(ticket, now = new Date()) {
       owner,
       `Next scheduled ticket - ${newTicketId} (${formatWhen(when, timeZone)})`,
       wrap('The next scheduled job is ready', `
-        <p>${escapeHtml(ticket.ticketid)} was resolved, so the next one in the repeat (${RECURRENCE_LABELS[ticket.recurrence]}) has been created for you.</p>
+        <p>${escapeHtml(ticket.ticketid)} was resolved, so the next one in the repeat (${escapeHtml(ticket.recurrence)}) has been created for you.</p>
         <table style="width: 100%; border-collapse: collapse;">
           <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${newTicketId}</td></tr>
           <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Title</strong></td><td style="padding: 8px;">${escapeHtml(ticket.title)}</td></tr>
@@ -207,4 +204,4 @@ async function runScheduledReminders() {
   }
 }
 
-module.exports = { RECURRENCES, parseSchedule, nextOccurrence, formatWhen, createNextOccurrence, runScheduledReminders }
+module.exports = { parseSchedule, nextOccurrence, formatWhen, createNextOccurrence, runScheduledReminders }

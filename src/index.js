@@ -88,7 +88,9 @@ app.use('/api/reports', reportRoutes)
 const platformReportRoutes = require('./routes/platformReports')
 app.use('/api/platform/reports', platformReportRoutes)
 const businessHoursRoutes = require('./routes/businessHours')
+const repeatOptionRoutes = require('./routes/repeatOptions')
 app.use('/api/business-hours', businessHoursRoutes)
+app.use('/api/repeat-options', repeatOptionRoutes)
 
 // Checks every company sitting over its user limit and locks out the
 // extras once their 30-working-day grace period has expired (see

@@ -35,37 +35,47 @@ const { parseSchedule, nextOccurrence, createNextOccurrence, runScheduledReminde
 const { roundStart, activeBusinessHours } = require('./businessHours')
 
 const NOW = new Date('2026-06-01T10:00:00Z')
+const WEEK = { every: 1, unit: 'week' }
+const MONTH = { every: 1, unit: 'month' }
+
+test('nextOccurrence: custom intervals - every 2 weeks, every 10 days, every 6 months', () => {
+  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', { every: 2, unit: 'week' }, 'UTC', new Date('2026-01-04T00:00:00Z')).toISOString(), '2026-01-17T09:00:00.000Z')
+  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', { every: 10, unit: 'day' }, 'UTC', new Date('2026-01-04T00:00:00Z')).toISOString(), '2026-01-13T09:00:00.000Z')
+  assert.equal(nextOccurrence('2026-01-31T09:00:00Z', { every: 6, unit: 'month' }, 'UTC', new Date('2026-02-01T00:00:00Z')).toISOString(), '2026-07-31T09:00:00.000Z')
+  assert.equal(nextOccurrence('2026-08-31T09:00:00Z', { every: 6, unit: 'month' }, 'UTC', new Date('2026-09-01T00:00:00Z')).toISOString(), '2027-02-28T09:00:00.000Z')
+})
 
 test('parseSchedule: optional, future, within two years, repeat needs a date', () => {
-  assert.deepEqual(parseSchedule({}, NOW), { scheduledFor: null, recurrence: null })
+  assert.deepEqual(parseSchedule({}, NOW), { scheduledFor: null, wantsRepeat: false })
   assert.equal(parseSchedule({ scheduledFor: 'nonsense' }, NOW).error, 'Pick a valid date and time.')
   assert.match(parseSchedule({ scheduledFor: '2026-05-01T10:00:00Z' }, NOW).error, /in the future/)
   assert.match(parseSchedule({ scheduledFor: '2029-01-01T10:00:00Z' }, NOW).error, /within the next 2 years/)
-  assert.match(parseSchedule({ recurrence: 'monthly' }, NOW).error, /Pick a date and time/)
-  assert.match(parseSchedule({ scheduledFor: '2026-07-01T10:00:00Z', recurrence: 'daily' }, NOW).error, /weekly, monthly, quarterly or yearly/)
-  const ok = parseSchedule({ scheduledFor: '2026-07-01T10:00:00Z', recurrence: 'monthly' }, NOW)
+  assert.match(parseSchedule({ repeatOptionId: 3 }, NOW).error, /Pick a date and time/)
+  assert.match(parseSchedule({ keepRepeat: true }, NOW).error, /Pick a date and time/)
+  const ok = parseSchedule({ scheduledFor: '2026-07-01T10:00:00Z', repeatOptionId: 3 }, NOW)
   assert.equal(ok.scheduledFor.toISOString(), '2026-07-01T10:00:00.000Z')
-  assert.equal(ok.recurrence, 'monthly')
+  assert.equal(ok.wantsRepeat, true)
 })
 
 test('nextOccurrence: weekly keeps the local time across the UK clock change', () => {
   const from = '2026-03-21T09:00:00Z' // Saturday 09:00 GMT
-  assert.equal(nextOccurrence(from, 'weekly', 'Europe/London', new Date('2026-03-22T00:00:00Z')).toISOString(), '2026-03-28T09:00:00.000Z')
-  assert.equal(nextOccurrence(from, 'weekly', 'Europe/London', new Date('2026-03-29T00:00:00Z')).toISOString(), '2026-04-04T08:00:00.000Z') // 09:00 BST
+  assert.equal(nextOccurrence(from, WEEK, 'Europe/London', new Date('2026-03-22T00:00:00Z')).toISOString(), '2026-03-28T09:00:00.000Z')
+  assert.equal(nextOccurrence(from, WEEK, 'Europe/London', new Date('2026-03-29T00:00:00Z')).toISOString(), '2026-04-04T08:00:00.000Z') // 09:00 BST
 })
 
 test('nextOccurrence: month ends clamp without drifting', () => {
   const from = '2026-01-31T09:00:00Z'
-  assert.equal(nextOccurrence(from, 'monthly', 'UTC', new Date('2026-02-01T00:00:00Z')).toISOString(), '2026-02-28T09:00:00.000Z')
-  assert.equal(nextOccurrence(from, 'monthly', 'UTC', new Date('2026-03-01T00:00:00Z')).toISOString(), '2026-03-31T09:00:00.000Z')
+  assert.equal(nextOccurrence(from, MONTH, 'UTC', new Date('2026-02-01T00:00:00Z')).toISOString(), '2026-02-28T09:00:00.000Z')
+  assert.equal(nextOccurrence(from, MONTH, 'UTC', new Date('2026-03-01T00:00:00Z')).toISOString(), '2026-03-31T09:00:00.000Z')
 })
 
 test('nextOccurrence: quarterly and yearly, and missed occurrences are skipped', () => {
-  assert.equal(nextOccurrence('2026-01-15T08:00:00Z', 'quarterly', 'UTC', new Date('2026-01-20T00:00:00Z')).toISOString(), '2026-04-15T08:00:00.000Z')
-  assert.equal(nextOccurrence('2026-01-15T08:00:00Z', 'yearly', 'UTC', new Date('2026-01-20T00:00:00Z')).toISOString(), '2027-01-15T08:00:00.000Z')
+  assert.equal(nextOccurrence('2026-01-15T08:00:00Z', { every: 3, unit: 'month' }, 'UTC', new Date('2026-01-20T00:00:00Z')).toISOString(), '2026-04-15T08:00:00.000Z')
+  assert.equal(nextOccurrence('2026-01-15T08:00:00Z', { every: 1, unit: 'year' }, 'UTC', new Date('2026-01-20T00:00:00Z')).toISOString(), '2027-01-15T08:00:00.000Z')
   // Resolved six weeks late: next is the first Saturday after today, not a pile of overdue ones.
-  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', 'weekly', 'UTC', new Date('2026-02-10T00:00:00Z')).toISOString(), '2026-02-14T09:00:00.000Z')
-  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', 'fortnightly', 'UTC', NOW), null)
+  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', WEEK, 'UTC', new Date('2026-02-10T00:00:00Z')).toISOString(), '2026-02-14T09:00:00.000Z')
+  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', { every: 1, unit: 'fortnight' }, 'UTC', NOW), null)
+  assert.equal(nextOccurrence('2026-01-03T09:00:00Z', null, 'UTC', NOW), null)
 })
 
 test('the SLA clock starts at the scheduled time, not when the ticket was raised', () => {
@@ -80,7 +90,7 @@ test('the SLA clock starts at the scheduled time, not when the ticket was raised
   assert.equal(activeBusinessHours(t, new Date('2026-06-05T10:00:00Z'), hours), 0)
 })
 
-const base = () => ({ id: 7, ticketid: 'KS-007', title: 'Monthly server check', description: 'Check', category: 'General', priority: 'Medium', assignedto: 'Ann', clientemail: 'c@x.com', clientorgid: null, companyid: 5, recurrence: 'monthly', scheduledfor: '2026-06-06T09:00:00Z', recurrenceseriesid: 7 })
+const base = () => ({ id: 7, ticketid: 'KS-007', title: 'Monthly server check', description: 'Check', category: 'General', priority: 'Medium', assignedto: 'Ann', clientemail: 'c@x.com', clientorgid: null, companyid: 5, recurrence: 'Every month', recurrenceevery: 1, recurrenceunit: 'month', scheduledfor: '2026-06-06T09:00:00Z', recurrenceseriesid: 7 })
 
 test('resolving a repeating ticket creates the next one with owner, helpers and an email', async () => {
   reset(); db.agents = [{ name: 'Ann', email: 'ann@x.com' }]; db.helperEmails = ['tom@x.com']
@@ -89,15 +99,16 @@ test('resolving a repeating ticket creates the next one with owner, helpers and 
   assert.equal(next.scheduledFor.toISOString(), '2026-07-06T09:00:00.000Z')
   const p = db.tickets[0]
   assert.equal(p[0], 'KS-200'); assert.equal(p[5], 'Ann'); assert.equal(p[9], 'Open/Assigned')
-  assert.equal(p[10].toISOString(), '2026-07-06T09:00:00.000Z'); assert.equal(p[11], 'monthly'); assert.equal(p[12], 7)
+  assert.equal(p[10].toISOString(), '2026-07-06T09:00:00.000Z'); assert.equal(p[11], 'Every month'); assert.equal(p[12], 7); assert.equal(p[13], 1); assert.equal(p[14], 'month')
   assert.equal(db.helpers.length, 1)
-  assert.match(db.history[0], /next monthly occurrence of KS-007/)
+  assert.match(db.history[0], /next occurrence of KS-007 \(Every month\)/)
   assert.equal(emails.length, 1); assert.equal(emails[0].to, 'ann@x.com'); assert.equal(emails[0].cc, 'tom@x.com')
 })
 
 test('next occurrence: nothing for one-off tickets or when one in the series is still open; unassigned if the owner left', async () => {
   reset(); db.agents = []; db.helperEmails = []
   assert.equal(await createNextOccurrence({ ...base(), recurrence: null }, NOW), null)
+  assert.equal(await createNextOccurrence({ ...base(), recurrence: 'Every blue moon', recurrenceevery: null, recurrenceunit: null }, NOW), null)
   assert.equal(await createNextOccurrence({ ...base(), scheduledfor: null }, NOW), null)
   db.openInSeries = true
   assert.equal(await createNextOccurrence(base(), NOW), null)
@@ -115,4 +126,11 @@ test('the 24-hour reminder goes to the owner with helpers copied', async () => {
   assert.equal(emails[0].to, 'ann@x.com'); assert.equal(emails[0].cc, 'tom@x.com,zed@x.com')
   assert.match(emails[0].subject, /Reminder: KS-007 starts .*09:00/) // 06:00Z is 09:00 in Nairobi
   reset(); db.reminderRows = []; await runScheduledReminders(); assert.equal(emails.length, 0)
+})
+
+test('a job started under the first release (a plain word, no stored interval) still repeats', async () => {
+  reset(); db.agents = [{ name: 'Ann', email: 'ann@x.com' }]; db.helperEmails = []
+  await createNextOccurrence({ ...base(), recurrence: 'quarterly', recurrenceevery: null, recurrenceunit: null, scheduledfor: '2026-06-06T09:00:00Z' }, NOW)
+  const p = db.tickets[0]
+  assert.equal(p[10].toISOString(), '2026-09-06T09:00:00.000Z'); assert.equal(p[13], 3); assert.equal(p[14], 'month')
 })

@@ -9,6 +9,7 @@ const { generateSupportEmail } = require('../utils/supportEmail')
 const { isValidEmail } = require('../utils/validateEmail')
 const { checkAndTrackOverLimit, enforceExpiredGracePeriods } = require('../utils/overLimitTracking')
 const { seedDefaultLevels } = require('../utils/agentLevels')
+const { seedDefaultRepeatOptions } = require('../utils/repeatOptions')
 const { runEscalations } = require('../utils/escalation')
 const { parsePlanLimits } = require('../utils/planLimits')
 const { nextTrialEnd } = require('../utils/trial')
@@ -144,6 +145,7 @@ router.post('/', authenticateToken, requirePlatformOwner, async (req, res) => {
     )
 
     await seedDefaultLevels(companyId)
+    await seedDefaultRepeatOptions(pool, companyId)
 
     if (verificationToken) {
       sendEmail(

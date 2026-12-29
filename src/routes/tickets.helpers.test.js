@@ -50,6 +50,7 @@ const fakePool = {
     if (/^SELECT 1 FROM Tickets WHERE recurrenceSeriesId/i.test(q)) return { rows: [] }
     if (/^SELECT a\.email FROM TicketHelpers h JOIN Agents/i.test(q)) return { rows: [] }
     if (/FROM Companies WHERE id/i.test(q)) return { rows: [{ businessdays: 'Mon,Tue,Wed,Thu,Fri', businesshoursstart: '09:00', businesshoursend: '17:00', timezone: 'Africa/Nairobi' }] }
+    if (/FROM RepeatOptions WHERE id/i.test(q)) return { rows: String(params[0]) === '3' ? [{ name: 'Every 2 weeks', everyn: 2, unit: 'week' }] : [] }
     if (/^INSERT INTO Tickets /i.test(q)) { created.push(params); return { rows: [{ id: 99 }] } }
     if (/FROM Memberships m JOIN People p/i.test(q)) return { rows: [] }
     if (/^SELECT email FROM Agents WHERE name/i.test(q)) { const a = agents.find(x => x.name === params[0]); return { rows: a ? [{ email: a.email }] : [] } }
@@ -229,16 +230,20 @@ const inDays = n => new Date(Date.now() + n * 864e5).toISOString()
 
 test('an agent or admin can schedule a ticket and make it repeat', async () => {
   reset()
-  const r = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(10), recurrence: 'monthly' }) })
+  const r = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(10), repeatOptionId: 3 }) })
   assert.equal(r.status, 201)
   const p = created[0]
   assert.ok(p[11] instanceof Date && p[11] > new Date())
-  assert.equal(p[12], 'monthly')
+  assert.deepEqual([p[12], p[13], p[14]], ['Every 2 weeks', 2, 'week']) // the choice's interval is copied onto the ticket
   assert.deepEqual(seriesUpdates, [99]) // the first ticket names its own series
   reset()
   assert.equal((await call('post', '/', admin, { body: newTicket({ scheduledFor: inDays(3) }) })).status, 201)
   assert.equal(seriesUpdates.length, 0) // a one-off has no series
   assert.equal(created[0][12], null)
+  // The first release's words still work.
+  reset()
+  await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(10), recurrence: 'monthly' }) })
+  assert.deepEqual([created[0][12], created[0][13], created[0][14]], ['Every month', 1, 'month'])
 })
 
 test('scheduling rules at creation: staff only, future date, a repeat needs a date', async () => {
@@ -246,8 +251,10 @@ test('scheduling rules at creation: staff only, future date, a repeat needs a da
   assert.equal((await call('post', '/', U('Cli', 'client'), { body: newTicket({ assignedTo: undefined, scheduledFor: inDays(3) }) })).status, 403)
   const past = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(-1) }) })
   assert.equal(past.status, 400); assert.match(past.body.error, /future/)
-  const noDate = await call('post', '/', U('Meera'), { body: newTicket({ recurrence: 'weekly' }) })
+  const noDate = await call('post', '/', U('Meera'), { body: newTicket({ repeatOptionId: 3 }) })
   assert.equal(noDate.status, 400)
+  const gone = await call('post', '/', U('Meera'), { body: newTicket({ scheduledFor: inDays(3), repeatOptionId: 99 }) })
+  assert.equal(gone.status, 404); assert.match(gone.body.error, /no longer exists/)
   assert.equal(created.length, 0)
   // An ordinary ticket is untouched.
   assert.equal((await call('post', '/', U('Meera'), { body: newTicket() })).status, 201)
@@ -257,15 +264,20 @@ test('scheduling rules at creation: staff only, future date, a repeat needs a da
 test('the owner can reschedule, stop the repeat or clear the schedule; others cannot', async () => {
   reset()
   const when = inDays(20)
-  const r = await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, recurrence: 'weekly' } })
+  const r = await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, repeatOptionId: 3 } })
   assert.equal(r.status, 200)
-  assert.equal(scheduleUpdates[0][1], 'weekly'); assert.equal(scheduleUpdates[0][2], 7) // series id falls back to the ticket
-  assert.match(history[0], /Scheduled for .*repeats weekly/)
+  assert.deepEqual(scheduleUpdates[0].slice(1, 5), ['Every 2 weeks', 2, 'week', 7]) // series id falls back to the ticket
+  assert.match(history[0], /Scheduled for .*repeats: Every 2 weeks/)
+  // Moving the date but keeping the repeat the ticket already has (even if its choice was later deleted).
+  ticket.recurrence = 'Every 6 months'; ticket.recurrenceevery = 6; ticket.recurrenceunit = 'month'
+  await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, keepRepeat: true } })
+  assert.deepEqual(scheduleUpdates[1].slice(1, 4), ['Every 6 months', 6, 'month'])
+  assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when, repeatOptionId: 99 } })).status, 404)
   await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: when } })
-  assert.equal(scheduleUpdates[1][1], null) // repeat stopped, date kept
+  assert.equal(scheduleUpdates[2][1], null) // repeat stopped, date kept
   await call('put', '/:id/schedule', admin, { body: {} })
-  assert.deepEqual(scheduleUpdates[2].slice(0, 3), [null, null, null])
-  assert.equal(history[2], 'Schedule removed')
+  assert.deepEqual(scheduleUpdates[3].slice(0, 4), [null, null, null, null])
+  assert.equal(history[history.length - 1], 'Schedule removed')
   helpers = ['Tom'] // a helper can reach the ticket but not change its schedule
   assert.equal((await call('put', '/:id/schedule', U('Tom'), { body: { scheduledFor: when } })).status, 403)
   assert.equal((await call('put', '/:id/schedule', U('Ann'), { body: { scheduledFor: inDays(-2) } })).status, 400)
@@ -275,12 +287,12 @@ test('the owner can reschedule, stop the repeat or clear the schedule; others ca
 
 test('resolving a repeating ticket creates the next one and says so', async () => {
   reset()
-  ticket.recurrence = 'weekly'; ticket.scheduledfor = inDays(-3); ticket.recurrenceseriesid = 7; ticket.description = 'd'; ticket.priority = 'Low'
+  ticket.recurrence = 'Every week'; ticket.recurrenceevery = 1; ticket.recurrenceunit = 'week'; ticket.scheduledfor = inDays(-3); ticket.recurrenceseriesid = 7; ticket.description = 'd'; ticket.priority = 'Low'
   const r = await call('put', '/:id', U('Ann'), { body: { status: 'Resolved', assignedTo: 'Ann', resolvedAt: new Date().toISOString() } })
   assert.equal(r.status, 200)
   assert.equal(r.body.nextTicket.ticketId, 'KS-100')
   assert.equal(created.length, 1)
-  assert.equal(created[0][11], 'weekly')
+  assert.equal(created[0][11], 'Every week')
   assert.ok(created[0][10] > new Date()) // the next one is in the future
   // An ordinary ticket resolves exactly as before.
   reset()
