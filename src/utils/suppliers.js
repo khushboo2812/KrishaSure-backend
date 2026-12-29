@@ -40,12 +40,20 @@ async function getAssigneeSupplierCategories(pool, agentName, companyId) {
   return parseCategories(row.skills)
 }
 
-// Clients only ever reach tickets they raised themselves — matching
-// what the app shows them. Without this, any client could fetch every
-// ticket in the company (including an MSP's other clients' tickets)
-// straight from the API.
+// Whether this email is on the ticket's "Notify client" list (stored
+// lower-case, comma-separated).
+function isNotifiedClient(ticket, email) {
+  const wanted = (email || '').trim().toLowerCase()
+  return !!wanted && (ticket.notifyemails || '').toLowerCase().split(',').some(e => e.trim() === wanted)
+}
+
+// Clients only reach tickets they raised themselves, or ones they've been
+// named on as the client to notify (planned work raised by the team on
+// their behalf) — matching what the app shows them. Without this, any
+// client could fetch every ticket in the company (including an MSP's
+// other clients' tickets) straight from the API.
 function clientCanSeeTicket(user, ticket) {
-  return user.role !== 'client' || (ticket.clientemail || '').toLowerCase() === (user.email || '').toLowerCase()
+  return user.role !== 'client' || (ticket.clientemail || '').toLowerCase() === (user.email || '').toLowerCase() || isNotifiedClient(ticket, user.email)
 }
 
 // One check for "can this user reach this ticket at all", beyond it
@@ -64,4 +72,4 @@ async function userCanSeeTicket(pool, user, ticket, { skipAgentScope = false } =
   return true
 }
 
-module.exports = { parseCategories, getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCategories, clientCanSeeTicket, userCanSeeTicket }
+module.exports = { isNotifiedClient, parseCategories, getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCategories, clientCanSeeTicket, userCanSeeTicket }
