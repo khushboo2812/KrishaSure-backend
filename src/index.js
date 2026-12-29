@@ -123,3 +123,10 @@ const { runTrialReminders } = require('./utils/trialReminders')
 const TRIAL_REMINDER_INTERVAL_MS = 60 * 60 * 1000
 setTimeout(() => runTrialReminders().catch(err => console.error('Trial reminder run failed:', err.message)), 150 * 1000)
 setInterval(() => runTrialReminders().catch(err => console.error('Trial reminder run failed:', err.message)), TRIAL_REMINDER_INTERVAL_MS)
+
+// Reminder email 24h before scheduled work starts (see
+// utils/scheduledWork.js) — every 15 minutes, each sent once per ticket.
+const { runScheduledReminders } = require('./utils/scheduledWork')
+const SCHEDULED_REMINDER_INTERVAL_MS = 15 * 60 * 1000
+setTimeout(() => runScheduledReminders().catch(err => console.error('Scheduled reminder run failed:', err.message)), 180 * 1000)
+setInterval(() => runScheduledReminders().catch(err => console.error('Scheduled reminder run failed:', err.message)), SCHEDULED_REMINDER_INTERVAL_MS)

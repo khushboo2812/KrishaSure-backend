@@ -12,6 +12,8 @@ const { getSupplierCategories, supplierCanSeeCategory, getAssigneeSupplierCatego
 const { EMAIL_LOGO } = require('../utils/emailBranding')
 const { reopenEligibility, reopenTicket } = require('../utils/reopenTicket')
 const { MAX_HELPERS, listHelpers, actorAgentName, parseHours } = require('../utils/ticketHelpers')
+const { parseSchedule, formatWhen, createNextOccurrence, RECURRENCES } = require('../utils/scheduledWork')
+const { getTicketBusinessHours } = require('../utils/pendingTickets')
 
 // A supplier only reaches tickets in their own categories and a client
 // only their own tickets; anything else answers 404, same as a ticket
@@ -131,6 +133,18 @@ router.post('/', authenticateToken, async (req, res) => {
       }
     }
 
+    // Planned work: an optional start time (the SLA clock starts then) and
+    // an optional repeat. Staff only — it's work the team plans, not
+    // something a client sets.
+    let schedule = { scheduledFor: null, recurrence: null }
+    if (req.body.scheduledFor || req.body.recurrence) {
+      if (req.user.role !== 'agent' && req.user.role !== 'superadmin' && req.user.role !== 'platform_owner') {
+        return res.status(403).json({ error: 'Only agents and admins can schedule work.' })
+      }
+      schedule = parseSchedule(req.body)
+      if (schedule.error) return res.status(400).json({ error: schedule.error })
+    }
+
     const ticketId = await generateTicketId(pool)
 const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 
@@ -140,10 +154,20 @@ const initialStatus = assignedTo ? 'Open/Assigned' : 'Open/Unassigned'
 // whoever picks up the ticket isn't starting from zero. Stored as-is;
 // an empty/absent conversation is just null, nothing to validate.
 const insertResult = await pool.query(
-  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id',
-  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null]
+  'INSERT INTO Tickets (ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId, status, aiConversation, scheduledFor, recurrence) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id',
+  [ticketId, title, description, category, priority, assignedTo, clientEmail, companyId, clientOrgId || null, initialStatus, aiConversation && aiConversation.length > 0 ? JSON.stringify(aiConversation) : null, schedule.scheduledFor, schedule.recurrence]
 )
 const newTicketDbId = insertResult.rows[0].id
+if (schedule.recurrence) {
+  // The first ticket names the series; each next one carries it on.
+  await pool.query('UPDATE Tickets SET recurrenceSeriesId = id WHERE id = $1', [newTicketDbId])
+}
+const scheduleTimeZone = schedule.scheduledFor
+  ? ((await getTicketBusinessHours({ companyid: companyId, clientorgid: clientOrgId || null }))?.timezone || 'UTC')
+  : null
+const scheduledRow = schedule.scheduledFor
+  ? `<tr><td style="padding: 8px; background: #f4f7fb;"><strong>Scheduled for</strong></td><td style="padding: 8px;">${formatWhen(schedule.scheduledFor, scheduleTimeZone)}</td></tr>`
+  : ''
 
     for (const helper of helperAgents) {
       await addHelperToTicket({
@@ -171,6 +195,7 @@ const agentEmail = agentResult.rows[0]?.email
             <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${ticketId}</td></tr>
             <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Title</strong></td><td style="padding: 8px;">${title}</td></tr>
             <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Assigned To</strong></td><td style="padding: 8px;">${assignedTo}</td></tr>
+            ${scheduledRow}
           </table>
           <p style="color: #64748B; font-size: 12px;">⏱️ Response/resolution timers only count business hours — time outside the support team's working hours doesn't count against your SLA.</p>
           <br/>
@@ -193,6 +218,7 @@ const agentEmail = agentResult.rows[0]?.email
             <table style="width: 100%; border-collapse: collapse;">
               <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Ticket ID</strong></td><td style="padding: 8px;">${ticketId}</td></tr>
               <tr><td style="padding: 8px; background: #f4f7fb;"><strong>Client</strong></td><td style="padding: 8px;">${clientEmail}</td></tr>
+              ${scheduledRow}
             </table>
             ${hadAiConversation ? '<p style="color: #7C3AED; font-size: 13px; font-weight: 600;">✨ This client already spoke with the AI assistant before filing this ticket and didn\'t get a fix — that conversation is saved on the ticket for you to review.</p>' : ''}
             <br/>
@@ -254,6 +280,7 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
       )
     }
 
+    let nextScheduled = null
     await pool.query(
       'UPDATE Tickets SET status = $1, assignedTo = $2, resolvedAt = $3 WHERE id = $4 AND companyId = $5',
       [status, assignedTo, resolvedAt, id, companyId]
@@ -281,6 +308,13 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
         'INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)',
         [id, 'Resolved', name]
       )
+      // A repeating job creates its next occurrence when this one is done.
+      // A failure here must never undo the resolve itself.
+      try {
+        nextScheduled = await createNextOccurrence(ticket)
+      } catch (err) {
+        console.error('Next scheduled ticket failed:', err.message)
+      }
     }
 
     const admins = await pool.query("SELECT p.email FROM Memberships m JOIN People p ON m.personId = p.id WHERE m.role = 'superadmin' AND m.companyId = $1", [companyId])
@@ -340,7 +374,7 @@ router.put('/:id', authenticateToken, requireNotClient, async (req, res) => {
       }
     }
 
-    res.json({ message: 'Ticket updated successfully!!' })
+    res.json({ message: 'Ticket updated successfully!!', ...(nextScheduled ? { nextTicket: nextScheduled } : {}) })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -513,6 +547,38 @@ router.post('/:id/make-owner', authenticateToken, requireNotClient, async (req, 
     }
 
     res.json({ message: `${agentName} now owns this ticket.`, assignedTo: agentName, helpers: await listHelpers(pool, ticket.id) })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Change when planned work starts, change or stop its repeat. Same people
+// as helpers: an admin, the owner, or the owner's manager. Sending no
+// scheduledFor turns the ticket back into an ordinary one.
+router.put('/:id/schedule', authenticateToken, requireNotClient, async (req, res) => {
+  try {
+    const { companyId, name } = req.user
+    const ticket = await loadTicketFor(req, res)
+    if (!ticket) return
+    if (!(await canManageHelpers(req.user, ticket))) {
+      return res.status(403).json({ error: 'Only the ticket\'s owner, their manager or an admin can change its schedule.' })
+    }
+    if (ticket.status === 'Resolved') {
+      return res.status(400).json({ error: 'A resolved ticket can\'t be rescheduled.' })
+    }
+    const schedule = parseSchedule(req.body)
+    if (schedule.error) return res.status(400).json({ error: schedule.error })
+
+    await pool.query(
+      'UPDATE Tickets SET scheduledFor = $1, recurrence = $2, recurrenceSeriesId = $3, scheduledReminderSentAt = NULL WHERE id = $4 AND companyId = $5',
+      [schedule.scheduledFor, schedule.recurrence, schedule.recurrence ? (ticket.recurrenceseriesid || ticket.id) : null, ticket.id, companyId]
+    )
+    const timeZone = schedule.scheduledFor ? ((await getTicketBusinessHours(ticket))?.timezone || 'UTC') : null
+    const action = schedule.scheduledFor
+      ? `Scheduled for ${formatWhen(schedule.scheduledFor, timeZone)}${schedule.recurrence ? `, repeats ${schedule.recurrence}` : ''}`
+      : 'Schedule removed'
+    await pool.query('INSERT INTO TicketHistory (ticketId, action, performedBy) VALUES ($1, $2, $3)', [ticket.id, action, name])
+    res.json({ message: action, scheduledFor: schedule.scheduledFor, recurrence: schedule.recurrence })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }

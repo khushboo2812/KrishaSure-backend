@@ -103,8 +103,16 @@ function getEffectiveBusinessHours(companyBusinessHours, clientOrgBusinessHours)
 // Covers both finished Pending periods (pausedBusinessHours) and one
 // still running (pendingSince). Mirrored in the frontend's
 // ticketHelpers.js so live timers agree with reports.
+// When the current round of SLA time began: the latest of the ticket's
+// creation, its scheduled start (planned work doesn't start the clock
+// until then) and its last reopening.
+function roundStart(ticket) {
+  const marks = [ticket.createdat, ticket.scheduledfor, ticket.reopenedat].filter(Boolean)
+  return marks.reduce((latest, m) => (new Date(m) > new Date(latest) ? m : latest))
+}
+
 function activeBusinessHours(ticket, end, businessHours) {
-  const start = ticket.reopenedat || ticket.createdat
+  const start = roundStart(ticket)
   let hrs = businessHoursElapsed(start, end, businessHours) - (Number(ticket.pausedbusinesshours) || 0)
   if (ticket.pendingsince) {
     const pendingStart = new Date(ticket.pendingsince) > new Date(start) ? ticket.pendingsince : start
@@ -113,4 +121,4 @@ function activeBusinessHours(ticket, end, businessHours) {
   return Math.max(0, hrs)
 }
 
-module.exports = { businessMillisecondsElapsed, businessHoursElapsed, activeBusinessHours, getEffectiveBusinessHours, getZonedParts, zonedTimeToUtc }
+module.exports = { businessMillisecondsElapsed, businessHoursElapsed, activeBusinessHours, roundStart, getEffectiveBusinessHours, getZonedParts, zonedTimeToUtc }
